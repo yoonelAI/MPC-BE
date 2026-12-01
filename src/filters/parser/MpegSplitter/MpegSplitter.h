@@ -29,6 +29,7 @@
 #include <ITrackInfo.h>
 #include <IBDNavSource.h>
 #include <deque>
+#include <mutex>
 
 #define MpegSplitterName L"MPC MPEG Splitter"
 #define MpegSourceName   L"MPC MPEG Source"
@@ -89,7 +90,19 @@ class __declspec(uuid("DC257063-045F-4BE2-BD5B-E12279C464F0"))
 	LONG m_nBDNavMarkDone = 0;
 	DWORD m_dwBDNavMarkTick = 0;
 	void BDNavResync();
-	void OnBDNavDelivered(REFERENCE_TIME rt) override { if (m_pBDNavSource) m_pBDNavSource->SetDeliveredTime(rt); }
+	void OnBDNavDelivered(REFERENCE_TIME rtVideo, REFERENCE_TIME rtMax) override { if (m_pBDNavSource) m_pBDNavSource->SetDeliveredTime(rtVideo, rtMax); }
+	void OnBDNavLog(LPCWSTR line) override { if (m_pBDNavSource) m_pBDNavSource->Log(line); }
+	void OnBDNavTimeShift(REFERENCE_TIME rtDelta) override { if (m_pBDNavSource) m_pBDNavSource->ShiftStreamTime(rtDelta); }
+	LONGLONG OnBDNavAvailableBytes() override { return m_pBDNavSource ? m_pBDNavSource->GetAvailableBytes() : -1; }
+	int  m_nBDNavLoops = 0;
+	// clip changes inside the graph (other audio codec / streams): applied at the clip's first byte
+	LONG     m_nBDNavClipDone = 0;
+	LONG     m_nBDNavClipArm  = 0;
+	bool     m_bBDNavClipCrossed = false;   // the armed boundary was passed (epoch counted), stream change pending
+	LONGLONG m_llBDNavClipPos = 0;
+	CString  m_strBDNavClip;
+	std::recursive_mutex m_mtxBDNavStreams;   // stream lists: demux thread (clip change) vs IAMStreamSelect
+	HRESULT  BDNavClipChange(const CString& clipInfo);
 
 	HRESULT CreateOutputs(IAsyncReader* pAsyncReader);
 	void	ReadClipInfo(LPCOLESTR pszFileName);

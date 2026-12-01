@@ -773,6 +773,9 @@ void CAppSettings::ResetSettings()
 	iSmartSeekSize = 15;
 	iSmartSeekVR = 0;
 	fChapterMarker = true; // BDMenu: chapter marks on by default
+	bBDRemotePanel = true;
+	nBDRemotePosX = 500;
+	nBDRemotePosY = 30;
 	fFlybar = true;
 	fFlybarOnTop = false;
 	iPlsFontPercent = 100;
@@ -1458,6 +1461,9 @@ void CAppSettings::LoadSettings(bool bForce/* = false*/)
 	profile.ReadInt(IDS_R_SETTINGS, IDS_RS_SMARTSEEK_SIZE, iSmartSeekSize, 5, 30);
 	profile.ReadInt(IDS_R_SETTINGS, IDS_RS_SMARTSEEK_VIDEORENDERER, iSmartSeekVR, 0, 1);
 	profile.ReadBool(IDS_R_SETTINGS, IDS_RS_CHAPTER_MARKER, fChapterMarker);
+	profile.ReadBool(IDS_R_SETTINGS, L"BDRemotePanel", bBDRemotePanel);
+	profile.ReadInt(IDS_R_SETTINGS, L"BDRemotePosX", nBDRemotePosX, 0, 1000);
+	profile.ReadInt(IDS_R_SETTINGS, L"BDRemotePosY", nBDRemotePosY, 0, 1000);
 	profile.ReadBool(IDS_R_SETTINGS, IDS_RS_USE_FLYBAR, fFlybar);
 	profile.ReadBool(IDS_R_SETTINGS, IDS_RS_USE_FLYBAR_ONTOP, fFlybarOnTop);
 	profile.ReadInt(IDS_R_SETTINGS, IDS_RS_PLAYLISTFONTPERCENT, iPlsFontPercent, 100, 200);
@@ -1829,6 +1835,9 @@ void CAppSettings::SaveSettings()
 	profile.WriteInt(IDS_R_SETTINGS, IDS_RS_SMARTSEEK_SIZE, iSmartSeekSize);
 	profile.WriteInt(IDS_R_SETTINGS, IDS_RS_SMARTSEEK_VIDEORENDERER, iSmartSeekVR);
 	profile.WriteBool(IDS_R_SETTINGS, IDS_RS_CHAPTER_MARKER, fChapterMarker);
+	profile.WriteBool(IDS_R_SETTINGS, L"BDRemotePanel", bBDRemotePanel);
+	profile.WriteInt(IDS_R_SETTINGS, L"BDRemotePosX", nBDRemotePosX);
+	profile.WriteInt(IDS_R_SETTINGS, L"BDRemotePosY", nBDRemotePosY);
 	profile.WriteBool(IDS_R_SETTINGS, IDS_RS_USE_FLYBAR, fFlybar);
 	profile.WriteBool(IDS_R_SETTINGS, IDS_RS_USE_FLYBAR_ONTOP, fFlybarOnTop);
 	profile.WriteInt(IDS_R_SETTINGS, IDS_RS_PLAYLISTFONTPERCENT, iPlsFontPercent);

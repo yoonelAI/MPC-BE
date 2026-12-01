@@ -25,6 +25,7 @@
 #include "PlayerChildView.h"
 #include "PlayerPreView.h"
 #include "PlayerFlyBar.h"
+#include "BDNav/BDRemotePanel.h"
 #include "PlayerSeekBar.h"
 #include "PlayerToolBar.h"
 #include "PlayerInfoBar.h"
@@ -1358,6 +1359,29 @@ public:
 	int   BDNavPlayerAudioPid();
 	int   BDNavPlayerSubState();
 	void  BDNavPollStreams();
+
+	// BDMenu: on-screen remote panel (BD-J discs, toolbar button "RC")
+	CBDRemotePanel m_wndBDRemote{ this };
+	DWORD  m_dwBDRemoteActive = 0;                  // last mouse movement over the video
+	CPoint m_ptBDRemoteCursor = { INT_MIN, INT_MIN };
+	CString m_strBDRemoteState;                     // last logged show / hide state
+	bool  BDRemoteAvailable();
+	void  BDRemoteUpdate();
+	void  BDRemoteHide();
+	void  BDRemoteCommand(int cmd);
+	void  BDNavResumeIfPaused();   // a disc command while paused: play (like a disc player)
+	afx_msg void OnBDRemoteToggle();
+	afx_msg void OnUpdateBDRemote(CCmdUI* pCmdUI);
+
+	// BDMenu: "please wait" cover animation while a BD-J disc boots its own Java program (black
+	// screen + a spinning disc icon) so the long first wait does not look like the player hung.
+	// Cheap by design: only a small invalidated box, redrawn ~10x/s with a handful of GDI calls.
+	bool    m_bBDJLoadingShow = false;
+	int     m_nBDJLoadingAngle = 0;
+	CString m_strBDJLoadingDisc;
+	void    StartBDJLoadingAnim(const CString& discLabel);
+	void    StopBDJLoadingAnim();
+	bool    m_bBDJFirstPaintLogged = false;   // diagnostics: one-shot, see CChildView::OnPaint
 
 private:
 	int			GetStreamCount(DWORD dwSelGroup);

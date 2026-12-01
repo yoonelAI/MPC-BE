@@ -67,6 +67,7 @@ private:
 CString BDNavUTF8ToW(const char* s);
 CStringA BDNavWToUTF8(const CString& s);
 CString BDNavGetDiscRoot(const CString& path);   // .iso -> itself; ...\BDMV\index.bdmv -> disc root folder
+CString BDNavPlayerVersion();                    // MPC-BE version string (MainFrm.cpp)
 void BDNavLog(const CString& line);              // appends to bdnav.log next to mpc-be64.exe
 void BDNavLogRaw(const char* utf8, size_t len);   // appends raw UTF-8 text (libbluray log)
 CString BDNavGetExeDir();                         // folder of mpc-be64.exe

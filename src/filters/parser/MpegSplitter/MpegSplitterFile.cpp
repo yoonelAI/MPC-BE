@@ -923,6 +923,57 @@ static const struct {
 	{ 'AC-4', CMpegSplitterFile::stream_codec::AC4,   AC4_AUDIO   }
 };
 
+bool CMpegSplitterFile::BDNavDetectStreams(const std::vector<WORD>& pids, const __int64 start, const __int64 stop, const bool bReset)
+{
+	if (m_type != MPEG_TYPES::mpeg_ts || pids.empty()) {
+		return true;
+	}
+	if (bReset) {
+		mpeg_streams.clear();
+		avc_streams.clear();
+		hevc_streams.clear();
+		vvc_streams.clear();
+		dtshd_streams.clear();
+	}
+
+	// as during the opening: streams may be inserted into an empty list, mts are completed by the filter
+	const BOOL bOpeningCompleted = m_bOpeningCompleted;
+	m_bOpeningCompleted = FALSE;
+
+	auto allFound = [&]() {
+		for (const auto pid : pids) {
+			if (!m_streams[stream_type::audio].Find(pid)) {
+				return false;
+			}
+		}
+		return true;
+	};
+
+	Seek(start);
+	while (GetPos() < stop && !allFound()) {
+		trhdr h;
+		if (!ReadTR(h)) {
+			continue;
+		}
+		if (h.payload && ISVALIDPID(h.pid) && std::find(pids.cbegin(), pids.cend(), h.pid) != pids.cend()) {
+			const __int64 pos = GetPos();
+			BYTE b = 0;
+			peshdr h2;
+			if (h.payloadstart && (!NextMpegStartCode(b, 4) || !ReadPES(h2, b, h.pid))) {
+				Seek(h.next);
+				continue;
+			}
+			if (h.bytes > (GetPos() - pos)) {
+				AddStream(h.pid, b, h2.id_ext, h.bytes - (GetPos() - pos));
+			}
+		}
+		Seek(h.next);
+	}
+
+	m_bOpeningCompleted = bOpeningCompleted;
+	return allFound();
+}
+
 DWORD CMpegSplitterFile::AddStream(const WORD pid, BYTE pesid, const BYTE ext_id, const DWORD len, const BOOL bAddStream/* = TRUE*/)
 {
 	if (pid) {

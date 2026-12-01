@@ -53,6 +53,8 @@
 #define TIMER_BDNAV_REBUILD 0xBD0F
 #define TIMER_BDNAV_PLAYOUT 0xBD10
 #define TIMER_BDNAV_REPAINT 0xBD11
+#define TIMER_BDREMOTE 0xBD12
+#define TIMER_BDJLOADING 0xBD13
 
 #include <ExtLib/BaseClasses/mtype.h>
 #include <Mpconfig.h>
@@ -393,6 +395,8 @@ BEGIN_MESSAGE_MAP(CMainFrame, CFrameWnd)
 	ON_COMMAND(ID_NAVIGATE_AUDIO, OnMenuNavAudio)
 	ON_UPDATE_COMMAND_UI(ID_NAVIGATE_SUBTITLES, OnUpdateMenuNavSubtitle)
 	ON_UPDATE_COMMAND_UI(ID_NAVIGATE_AUDIO, OnUpdateMenuNavAudio)
+	ON_COMMAND(ID_NAVIGATE_BDREMOTE, OnBDRemoteToggle)
+	ON_UPDATE_COMMAND_UI(ID_NAVIGATE_BDREMOTE, OnUpdateBDRemote)
 
 	ON_COMMAND_RANGE(ID_PLAY_FRAMESTEP, ID_PLAY_FRAMESTEP_BACK, OnPlayFrameStep)
 	ON_UPDATE_COMMAND_UI_RANGE(ID_PLAY_FRAMESTEP, ID_PLAY_FRAMESTEP_BACK, OnUpdatePlayFrameStep)
@@ -2075,6 +2079,9 @@ void CMainFrame::OnMove(int x, int y)
 	}
 
 	FlyBarSetPos();
+	if (m_wndBDRemote.IsShown()) {
+		BDRemoteUpdate();   // BDMenu: the remote panel moves with the window (no timer delay)
+	}
 	OSDBarSetPos();
 }
 
@@ -2562,6 +2569,17 @@ void CMainFrame::OnTimer(UINT_PTR nIDEvent)
 	if (nIDEvent == TIMER_BDNAV_HIDE) {
 		KillTimer(TIMER_BDNAV_HIDE);
 		BDNavUpdateMenu(true);
+		return;
+	}
+	if (nIDEvent == TIMER_BDREMOTE) {
+		BDRemoteUpdate();
+		return;
+	}
+	if (nIDEvent == TIMER_BDJLOADING) {
+		m_nBDJLoadingAngle = (m_nBDJLoadingAngle + 10) % 360;
+		if (m_wndView.IsWindowVisible()) {
+			m_wndView.InvalidateRect(m_wndView.GetBDJLoadingRect(), TRUE);
+		}
 		return;
 	}
 	if (nIDEvent == TIMER_BDNAV_REPAINT) {
@@ -3342,6 +3360,10 @@ LRESULT CMainFrame::OnGraphNotify(WPARAM wParam, LPARAM lParam)
 					SetTimer(TIMER_BDNAV_REBUILD, 1, nullptr);
 					break;
 				}
+				if (m_bBDNavActive && !CBDNavigator::Get().IsNavEnded()
+						&& CBDNavigator::Get().RequestRebuild(L"the playback graph ended although the disc goes on")) {
+					break;   // BDMenu: never pause at an unexpected end of stream, continue with a new graph
+				}
 				if (!GraphEventComplete()) {
 					return hr;
 				}
@@ -3961,6 +3983,15 @@ void CMainFrame::OnLButtonDown(UINT nFlags, CPoint point)
 	SetFocus();
 
 	if (m_bBDNavActive && m_bBDNavMenuShown && BDNavMouse(point, true)) {
+		// this click is fully consumed by the disc menu -- it must not also be treated, on button-up,
+		// as an ordinary left click on the video (which defaults to toggling play/pause: AppSettings.cpp
+		// binds ID_PLAY_PLAYPAUSE to wmcmd::LDOWN). OnLButtonUp's "if (!m_bLeftMouseDown) return;" gate
+		// is meant to prevent exactly that, but it only works if m_bLeftMouseDown is actually false here;
+		// it is a single flag shared with ordinary (non-menu) clicks, and an earlier ordinary click can
+		// leave it stuck true (its own Up handler returns via the AssignedMouseToCmd branch without
+		// clearing it) -- explicitly clearing it here, for this click, closes that gap.
+		m_bLeftMouseDown = FALSE;
+		BDNavResumeIfPaused();
 		return;
 	}
 
@@ -4699,6 +4730,10 @@ void CMainFrame::OnUpdatePlayerStatus(CCmdUI* pCmdUI)
 void CMainFrame::OnFilePostOpenMedia(std::unique_ptr<OpenMediaData>& pOMD)
 {
 	ASSERT(m_eMediaLoadState == MLS_LOADING);
+	StopBDJLoadingAnim();
+	if (m_bBDNavActive) {
+		BDNavLog(L"player: MLS_LOADED (graph built, about to run / present the first frame)");
+	}
 	SetLoadState(MLS_LOADED);
 
 	// destroy invisible top-level d3dfs window if there is no video renderer
@@ -4845,9 +4880,15 @@ void CMainFrame::OnFilePostOpenMedia(std::unique_ptr<OpenMediaData>& pOMD)
 				&& s.iDMChangeDelay > 0) {
 			SetTimer(TIMER_DM_AUTOCHANGING, s.iDMChangeDelay * 1000, nullptr);
 		} else {
+			if (m_bBDNavActive) {
+				BDNavLog(L"player: new graph ready -> auto-play (OnFilePostOpenMedia)");
+			}
 			SendMessageW(WM_COMMAND, ID_PLAY_PLAY);
 		}
 	} else {
+		if (m_bBDNavActive) {
+			BDNavLog(L"player: new graph ready -> auto-pause (OnFilePostOpenMedia, CLSW_OPEN or nLoops<=0)");
+		}
 		SendMessageW(WM_COMMAND, ID_PLAY_PAUSE);
 	}
 	s.nCLSwitches &= ~CLSW_OPEN;
@@ -15082,6 +15123,10 @@ void CMainFrame::CloseMediaPrivate()
 	}
 	m_bBDNavActive = false;
 	m_bBDNavMenuShown = false;
+	if (!m_bBDNavKeepSession) {
+		KillTimer(TIMER_BDREMOTE);
+		BDRemoteHide();   // graph rebuild: the panel stays
+	}
 	m_pBDMenuSubPic.Release();
 	g_bBDNavSubpicNoQueue = false;
 	g_bBDNavNoQueueApplied = false;
@@ -18157,6 +18202,8 @@ void CMainFrame::CloseMedia(BOOL bNextIsOpened/* = FALSE*/)
 	if (m_eMediaLoadState == MLS_CLOSING || m_eMediaLoadState == MLS_CLOSED) {
 		return;
 	}
+
+	StopBDJLoadingAnim();
 
 	DLog(L"CMainFrame::CloseMedia() : start");
 
@@ -21421,6 +21468,16 @@ void CMainFrame::SaveHistory()
 
 void CMainFrame::Run()
 {
+	// diagnostics: the only two places that actually change the graph's play/pause state (every
+	// OnPlayPlay / OnPlayPause / OnFilePostOpenMedia auto-play-or-pause call funnels through here) --
+	// logging here, not at each caller, catches every path with one line, including ones this
+	// investigation has not found yet. Helps correlate a disc-side click with an unexpected pause
+	// that was not the click's own BDNavResumeIfPaused (e.g. a graph rebuild finishing and auto-pausing).
+	if (m_bBDNavActive) {
+		CString m;
+		m.Format(L"player: play state -> running (was %d)", (int)GetMediaState());
+		BDNavLog(m);
+	}
 	if (m_pMC) {
 		m_pMC->Run();
 	}
@@ -21430,6 +21487,11 @@ void CMainFrame::Run()
 
 void CMainFrame::Pause()
 {
+	if (m_bBDNavActive) {
+		CString m;
+		m.Format(L"player: play state -> paused (was %d)", (int)GetMediaState());
+		BDNavLog(m);
+	}
 	if (m_pMC) {
 		m_pMC->Pause();
 	}
@@ -21484,6 +21546,10 @@ BOOL CMainFrame::OpenBDNav(const CString& path, BOOL bAddRecent)
 		return FALSE;
 	}
 
+	if (nav.IsBDJDisc()) {
+		StartBDJLoadingAnim(nav.GetLabel());
+	}
+
 	m_bBDNavActive = true;
 	m_bBDNavMenuShown = false;
 	m_strBDNavOrigPath = fn;
@@ -21520,6 +21586,22 @@ LRESULT CMainFrame::OnBDNavNotify(WPARAM wParam, LPARAM lParam)
 				m_dwBDNavRebuildDeadline = m_dwBDNavRebuildTick + 8000;
 				SetTimer(TIMER_BDNAV_PLAYOUT, 40, nullptr);
 			}
+		}
+		return 0;
+	}
+	if (wParam == CBDNavigator::kNotifyStreams) {
+		// the running graph switched to a clip with other audio / subtitle streams: apply the disc selection
+		if (m_bBDNavActive && m_eMediaLoadState == MLS_LOADED) {
+			auto& nav = CBDNavigator::Get();
+			nav.TakeAudioPid();
+			const int pid = nav.GetDiscAudioPid();
+			if (pid > 0) {
+				BDNavSyncAudio(pid);
+			}
+			nav.TakeSubtitleChange();
+			BDNavSyncSubtitle();
+			m_nBDNavAudioSynced = BDNavPlayerAudioPid();
+			m_nBDNavSubSynced = BDNavPlayerSubState();
 		}
 		return 0;
 	}
@@ -21653,6 +21735,7 @@ void CMainFrame::BDNavAfterOpen()
 	BDNavUpdateChapters();
 	m_nBDNavAudioSynced = BDNavPlayerAudioPid();
 	m_nBDNavSubSynced = BDNavPlayerSubState();
+	SetTimer(TIMER_BDREMOTE, 150, nullptr);
 }
 
 void CMainFrame::BDNavUpdateChapters()
@@ -21927,10 +22010,12 @@ bool CMainFrame::BDNavKey(UINT vk)
 	const bool shift = (::GetKeyState(VK_SHIFT) & 0x8000) != 0;
 
 	if (ctrl && !shift && vk == 'M') {
+		BDNavResumeIfPaused();
 		nav.Popup();
 		return true;
 	}
 	if (!ctrl && !shift && vk == VK_HOME) {
+		BDNavResumeIfPaused();
 		nav.MenuCall();
 		return true;
 	}
@@ -21945,6 +22030,9 @@ bool CMainFrame::BDNavKey(UINT vk)
 	}
 
 	// number keys and the colour keys (F1-F4 = red, green, yellow, blue) while a menu is shown
+	if ((vk >= '0' && vk <= '9') || (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) || vk == VK_RETURN || (vk >= VK_F1 && vk <= VK_F4)) {
+		BDNavResumeIfPaused();
+	}
 	if (vk >= '0' && vk <= '9') {
 		nav.Key(BDNAV_KEY_0 + (vk - '0'));
 		return true;
@@ -21965,4 +22053,188 @@ bool CMainFrame::BDNavKey(UINT vk)
 		case VK_F4:     nav.Key(BDNAV_KEY_BLUE);   return true;
 		default:        return false;
 	}
+}
+
+// BDMenu: on-screen remote panel (BD-J menus usually ignore the mouse)
+
+CString BDNavPlayerVersion()
+{
+	return MPC_VERSION_FULL_WSTR;
+}
+
+bool CMainFrame::BDRemoteAvailable()
+{
+	if (!m_bBDNavActive) {
+		return false;
+	}
+	auto& nav = CBDNavigator::Get();
+	return nav.IsOpen() && nav.IsBDJDisc();
+}
+
+void CMainFrame::BDRemoteHide()
+{
+	if (m_wndBDRemote.GetSafeHwnd() && m_wndBDRemote.IsWindowVisible()) {
+		m_wndBDRemote.ShowWindow(SW_HIDE);
+	}
+}
+
+void CMainFrame::BDRemoteUpdate()
+{
+	const auto& s = AfxGetAppSettings();
+	const DWORD now = GetTickCount();
+	const bool bDragging = m_wndBDRemote.IsDragging();
+	bool bShow = false;
+	CRect rcVideo;
+	LPCWSTR why = !s.bBDRemotePanel ? L"switched off" : !BDRemoteAvailable() ? L"not a BD-J disc"
+		: m_eMediaLoadState != MLS_LOADED ? L"not loaded" : m_bInMenu ? L"player menu open"
+		: IsIconic() ? L"minimized" : L"video hidden / exclusive full screen";
+
+	if (m_eMediaLoadState == MLS_LOADING && m_bBDNavActive) {
+		return;   // graph rebuild: keep the panel as it is
+	}
+
+	if (s.bBDRemotePanel && BDRemoteAvailable() && m_eMediaLoadState == MLS_LOADED
+			&& m_wndView.GetSafeHwnd() && m_wndView.IsWindowVisible() && !IsIconic() && !m_bInMenu
+			&& !m_bIsMadVRExclusiveMode && !m_bIsMPCVRExclusiveMode && !IsD3DFullScreenMode()) {
+		CRect rcView;
+		m_wndView.GetWindowRect(&rcView);
+		rcVideo = m_wndView.GetVideoRect();
+		m_wndView.ClientToScreen(&rcVideo);
+		rcVideo &= rcView;
+
+		why = L"video area too small";
+		if (rcVideo.Width() >= 240 && rcVideo.Height() >= 120) {
+			CPoint pt;
+			::GetCursorPos(&pt);
+			if (pt != m_ptBDRemoteCursor) {
+				m_ptBDRemoteCursor = pt;
+				if (rcView.PtInRect(pt)) {
+					m_dwBDRemoteActive = now;
+				}
+			}
+			const bool bOver   = m_wndBDRemote.IsCursorOver();
+			const bool bRecent = (now - m_dwBDRemoteActive) < 3000;
+			// BD-J disc: shown whenever the mouse moves over the video (menus, intros and the movie:
+			// the pop-up menu is opened from the panel), hidden 3 s after the last movement
+			const bool bForeground = (::GetForegroundWindow() == m_hWnd) || bOver || bDragging;
+			bShow = bForeground && (bOver || bDragging || bRecent);
+			why = !bForeground ? L"player not in front" : L"no mouse movement for 3 s";
+		}
+	}
+
+	{
+		// log the state changes (helps with "the panel did not appear" reports)
+		const CString state = bShow ? CString(L"shown") : (CString(L"hidden: ") + why);
+		if (state != m_strBDRemoteState && (bShow || m_wndBDRemote.IsShown() || m_strBDRemoteState.IsEmpty())) {
+			m_strBDRemoteState = state;
+			BDNavLog(L"remote panel " + state);
+		}
+	}
+
+	if (bShow) {
+		if (!m_wndBDRemote.CreatePanel()) {
+			return;
+		}
+		m_wndBDRemote.Place(rcVideo);
+		if (!m_wndBDRemote.IsWindowVisible()) {
+			m_wndBDRemote.ShowWindow(SW_SHOWNOACTIVATE);
+		}
+	} else if (!bDragging) {
+		BDRemoteHide();
+	}
+}
+
+void CMainFrame::BDRemoteCommand(int cmd)
+{
+	m_dwBDRemoteActive = GetTickCount();
+
+	if (cmd == CBDRemotePanel::CMD_CLOSE) {
+		// x on the panel = the toolbar button off
+		AfxGetAppSettings().bBDRemotePanel = false;
+		BDRemoteHide();
+		m_wndToolBar.UpdateBDRemoteButton();
+		return;
+	}
+	if (!BDRemoteAvailable() || m_eMediaLoadState != MLS_LOADED) {
+		return;
+	}
+
+	auto& nav = CBDNavigator::Get();
+	if (cmd != CBDRemotePanel::CMD_LEFT && cmd != CBDRemotePanel::CMD_UP && cmd != CBDRemotePanel::CMD_DOWN && cmd != CBDRemotePanel::CMD_RIGHT) {
+		BDNavResumeIfPaused();
+	}
+	switch (cmd) {
+		case CBDRemotePanel::CMD_LEFT:   nav.Key(BDNAV_KEY_LEFT);   break;
+		case CBDRemotePanel::CMD_UP:     nav.Key(BDNAV_KEY_UP);     break;
+		case CBDRemotePanel::CMD_DOWN:   nav.Key(BDNAV_KEY_DOWN);   break;
+		case CBDRemotePanel::CMD_RIGHT:  nav.Key(BDNAV_KEY_RIGHT);  break;
+		case CBDRemotePanel::CMD_OK:     nav.Key(BDNAV_KEY_ENTER);  break;
+		case CBDRemotePanel::CMD_RED:    nav.Key(BDNAV_KEY_RED);    break;
+		case CBDRemotePanel::CMD_GREEN:  nav.Key(BDNAV_KEY_GREEN);  break;
+		case CBDRemotePanel::CMD_YELLOW: nav.Key(BDNAV_KEY_YELLOW); break;
+		case CBDRemotePanel::CMD_BLUE:   nav.Key(BDNAV_KEY_BLUE);   break;
+		case CBDRemotePanel::CMD_POPUP:  nav.Popup();               break;
+		case CBDRemotePanel::CMD_MENU:   nav.MenuCall();            break;
+		default: break;
+	}
+}
+
+void CMainFrame::BDNavResumeIfPaused()
+{
+	// paused graph = no data is read -> what the disc starts (play, chapter, menu) would only happen
+	// after the next "play". Disc players resume playback on a menu command.
+	if (m_bBDNavActive && m_eMediaLoadState == MLS_LOADED && GetMediaState() == State_Paused) {
+		BDNavLog(L"disc command while paused -> play");
+		SendMessageW(WM_COMMAND, ID_PLAY_PLAY);
+	}
+}
+
+void CMainFrame::StartBDJLoadingAnim(const CString& discLabel)
+{
+	if (m_bBDJLoadingShow) {
+		return;
+	}
+	m_bBDJLoadingShow = true;
+	m_nBDJLoadingAngle = 0;
+	m_strBDJLoadingDisc = discLabel;
+	SetTimer(TIMER_BDJLOADING, 90, nullptr);   // ~11 fps: smooth enough, negligible CPU
+	if (m_wndView.GetSafeHwnd()) {
+		m_wndView.InvalidateRect(nullptr, TRUE);
+	}
+	// diagnostics: logged to the same file as the navigation events (same lock, same write order),
+	// so the position of this line relative to "menu plane: appears" tells which happened first -
+	// the cover screen is the only thing the user sees until this is followed by "player: MLS_LOADED"
+	BDNavLog(L"player: loading cover shown (BD-J boot)");
+}
+
+void CMainFrame::StopBDJLoadingAnim()
+{
+	if (!m_bBDJLoadingShow) {
+		return;
+	}
+	m_bBDJLoadingShow = false;
+	KillTimer(TIMER_BDJLOADING);
+	// one clean repaint: the cover disappears in the same frame the normal MLS_LOADED background
+	// (or the video itself, once it is ready to present) takes over - no half-drawn spinner left behind
+	if (m_wndView.GetSafeHwnd()) {
+		m_wndView.InvalidateRect(nullptr, TRUE);
+	}
+	BDNavLog(L"player: loading cover hidden (graph ready to present)");
+}
+
+void CMainFrame::OnBDRemoteToggle()
+{
+	auto& s = AfxGetAppSettings();
+	s.bBDRemotePanel = !s.bBDRemotePanel;
+	if (s.bBDRemotePanel) {
+		m_dwBDRemoteActive = GetTickCount();
+	}
+	m_wndToolBar.UpdateBDRemoteButton();
+	BDRemoteUpdate();
+}
+
+void CMainFrame::OnUpdateBDRemote(CCmdUI* pCmdUI)
+{
+	pCmdUI->Enable(BDRemoteAvailable());
+	m_wndToolBar.UpdateBDRemoteButton();
 }

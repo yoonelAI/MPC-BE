@@ -320,6 +320,10 @@ public:
 	CStreamsList m_streams;
 
 	void SearchStreams(const __int64 start, const __int64 stop, const DWORD msTimeOut = INFINITE);
+	// BDMenu: detect the given (audio) PIDs in [start, stop) after a clip change in a navigation stream;
+	// new streams are added with empty mts (the filter completes them)
+	// returns true when all PIDs were found. bReset: first call of a scan (clears partial headers)
+	bool BDNavDetectStreams(const std::vector<WORD>& pids, const __int64 start, const __int64 stop, const bool bReset);
 	DWORD AddStream(const WORD pid, BYTE pesid, const BYTE ext_id, const DWORD len, const BOOL bAddStream = TRUE);
 	void  AddHdmvPGStream(const WORD pid, LPCSTR language_code);
 	CMpegSplitterFile::CStreamList* GetMasterStream();

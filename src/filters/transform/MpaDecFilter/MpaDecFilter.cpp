@@ -473,9 +473,21 @@ HRESULT CMpaDecFilter::Receive(IMediaSample* pIn)
 		CMediaType mt(*pmt);
 		m_pInput->SetMediaType(&mt);
 		if (m_Subtype != pmt->subtype) {
+			// in-band change of the coding type (BDMenu: Blu-ray clips with other audio in one graph):
+			// SetMediaType() above opened the new decoder, drop the data of the old one
+			DLog(L"CMpaDecFilter::Receive() : in-band media type change %s -> %s", GetGUIDString(m_Subtype), GetGUIDString(pmt->subtype));
 			m_Subtype = pmt->subtype;
 			m_CodecId = FindCodec(m_Subtype);
 			m_bFallBackToPCM = false;
+			m_buff.Clear();
+			m_encbuff.clear();
+			m_hdmi_bitstream.Clear();
+			m_ps2_state.sync = false;
+			m_DTSHDProfile = 0;
+			m_bAtmos = false;
+			m_bResync = TRUE;
+			m_bNeedBitstreamCheck = TRUE;
+			m_bUpdateTimeCache = TRUE;
 		}
 		DeleteMediaType(pmt);
 		pmt = nullptr;

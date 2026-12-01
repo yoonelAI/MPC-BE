@@ -7,8 +7,9 @@
 #include "BDNavReader.h"
 #include "BDNavigator.h"
 
-#define BDNAV_MAXSTORESIZE  (3 * MEGABYTE)   // buffered TS data before the reader thread waits
-#define BDNAV_KEEPBEHIND    (512 * KILOBYTE) // data kept behind the read position
+#define BDNAV_MAXSTORESIZE  (1 * MEGABYTE)   // unread TS data before the reader thread waits (low-bitrate menus: about 3 s)
+#define BDNAV_WAKESTORESIZE (64 * MEGABYTE)  // ... while a user seek waits for the reader
+#define BDNAV_KEEPBEHIND    (10 * MEGABYTE)  // data kept behind the read position (clip change: the splitter reads up to 6 MB ahead and comes back)
 #define BDNAV_READSIZE      (6144 * 8)        // 8 aligned units = 256 BD-TS packets (short lock hold)
 // read at most this far ahead of playback (media time). The disc navigation (BD-J menus, HDMV timers,
 // seamless menu loops) works on the read position: with low-bitrate menu clips the splitter would
@@ -49,6 +50,8 @@ bool CBDNavStream::Start()
 	m_bSegmentEnd = FALSE;
 	m_bDrainedPosted = FALSE;
 	m_rtDelivered = -1;
+	m_rtDeliveredMax = -1;
+	m_bAheadLogged = 0;
 	CAMThread::Create();
 	if (FAILED(CAMThread::CallWorker(CMD_INIT))) {
 		Clear();
@@ -89,6 +92,14 @@ ULONGLONG CBDNavStream::GetPacketsSize()
 	return m_packets.empty() ? 0 : m_packets.back().m_end - m_packets.front().m_start;
 }
 
+ULONGLONG CBDNavStream::GetUnreadSize()
+{
+	// data not read by the splitter yet (the data kept behind the read position does not count)
+	CAutoLock cPacketLock(&m_csPacketsLock);
+	const ULONGLONG pos = m_pos;
+	return m_len > pos ? m_len - pos : 0;
+}
+
 void CBDNavStream::CheckBuffer()
 {
 	if (m_RequestCmd == CMD_RUN) {
@@ -113,6 +124,12 @@ void CBDNavStream::TruncateUnread()
 		CAutoLock lockM(&m_csMarkers);
 		while (!m_markers.empty() && m_markers.back().pos > cut) {
 			m_markers.pop_back();
+		}
+		// a clip change stays valid for the data that follows (the format of the clip being read now)
+		for (auto& c : m_clips) {
+			if (c.pos > cut) {
+				c.pos = cut;
+			}
 		}
 	}
 	if (cut >= m_len) {
@@ -143,6 +160,27 @@ void CBDNavStream::EmptyBuffer()
 	m_len = m_pos;
 }
 
+void CBDNavStream::SetDelivered(REFERENCE_TIME rtVideo, REFERENCE_TIME rtMax)
+{
+	m_rtDelivered = (rtVideo == INVALID_TIME) ? -1 : rtVideo;
+	m_rtDeliveredMax = (rtMax == INVALID_TIME) ? -1 : rtMax;
+	if (rtVideo != INVALID_TIME && rtMax != INVALID_TIME && rtMax - rtVideo > 60000000 && !InterlockedExchange(&m_bAheadLogged, 1)) {
+		CString m;
+		m.Format(L"stream: a packet ends %.1f s after the latest video packet (video %.3f s, max %.3f s)",
+			(rtMax - rtVideo) / 1e7, rtVideo / 1e7, rtMax / 1e7);
+		BDNavLog(m);
+	}
+}
+
+REFERENCE_TIME CBDNavStream::GetDelivered() const
+{
+	const REFERENCE_TIME v = m_rtDelivered, mx = m_rtDeliveredMax;
+	if (v < 0) {
+		return mx;
+	}
+	return std::min<REFERENCE_TIME>(std::max(v, mx), v + 10000000);
+}
+
 DWORD CBDNavStream::ThreadProc()
 {
 	SetThreadPriority(m_hThread, THREAD_PRIORITY_ABOVE_NORMAL);
@@ -150,6 +188,12 @@ DWORD CBDNavStream::ThreadProc()
 	auto& nav = CBDNavigator::Get();
 	auto buff = std::make_unique<BYTE[]>(BDNAV_READSIZE);
 	std::vector<CBDNavigator::Marker> markers;
+	DWORD dwWaitStart = 0;
+	bool  bWaitLogged = false;
+	// diagnostics: playback slower than real time (stream time vs wall clock while running)
+	DWORD dwSpeedTick = 0;
+	REFERENCE_TIME rtSpeedStream = 0;
+	int   nSpeedLogs = 0;
 
 	for (;;) {
 		m_RequestCmd = GetRequest();
@@ -169,16 +213,53 @@ DWORD CBDNavStream::ThreadProc()
 				Reply(S_OK);
 
 				while (!CheckRequest(nullptr) && !m_bEndOfStream && !m_bSegmentEnd) {
-					if (!m_SizeComplete && GetPacketsSize() > BDNAV_MAXSTORESIZE) {
+					const bool bWake = nav.IsSeekWake() || m_bDetecting;
+					if (m_pOwner && nSpeedLogs < 3) {
+						const DWORD tick = ::GetTickCount();
+						const REFERENCE_TIME st = m_pOwner->GetStreamTimeNow();
+						if (!m_pOwner->IsRunningNow() || !dwSpeedTick || st < rtSpeedStream) {
+							dwSpeedTick = tick;
+							rtSpeedStream = st;
+						} else if (tick - dwSpeedTick >= 4000) {
+							const double wall = (tick - dwSpeedTick) / 1000.0;
+							const double played = (st - rtSpeedStream) / 1e7;
+							if (played < wall * 0.7) {
+								nSpeedLogs++;
+								CString m;
+								m.Format(L"playback: only %.1f s played in %.1f s (stream %.3f s, video demuxed to %.3f s, unread %.1f MB)",
+									played, wall, st / 1e7, GetDeliveredVideo() / 1e7, GetUnreadSize() / 1048576.0);
+								BDNavLog(m);
+								if (played < wall * 0.4 && nav.RecentSoftSwitch()) {
+									// stalled right after switching streams in the running graph: start over
+									nav.RequestRebuild(L"playback stalled after switching clips in the running graph");
+								}
+							}
+							dwSpeedTick = tick;
+							rtSpeedStream = st;
+						}
+					}
+					if (!m_SizeComplete && GetUnreadSize() > (bWake ? BDNAV_WAKESTORESIZE : BDNAV_MAXSTORESIZE)) {
 						Sleep(10);
 						continue;
 					}
 					if (!m_SizeComplete && m_pOwner && m_RequestCmd == CMD_RUN) {
-						const REFERENCE_TIME delivered = m_rtDelivered;
-						if (delivered >= 0 && delivered - m_pOwner->GetStreamTimeNow() > BDNAV_MAXAHEAD) {
+						const REFERENCE_TIME delivered = GetDeliveredVideo();
+						const REFERENCE_TIME now = m_pOwner->GetStreamTimeNow();
+						if (delivered >= 0 && delivered - now > BDNAV_MAXAHEAD && !bWake) {
+							const DWORD tick = ::GetTickCount();
+							if (!dwWaitStart) {
+								dwWaitStart = tick;
+							} else if (!bWaitLogged && tick - dwWaitStart > 6000) {
+								bWaitLogged = true;
+								CString m;
+								m.Format(L"stream: reading has waited for playback for 6 s (video %.3f s, max %.3f s, stream %.3f s)",
+									delivered / 1e7, m_rtDeliveredMax / 1e7, now / 1e7);
+								BDNavLog(m);
+							}
 							Sleep(10);
 							continue;
 						}
+						dwWaitStart = 0;
 					}
 
 					bool bEvent = false;
@@ -203,6 +284,13 @@ DWORD CBDNavStream::ThreadProc()
 					if (!markers.empty()) {
 						CAutoLock lockM(&m_csMarkers);
 						for (const auto& mk : markers) {
+							if (mk.flags & CBDNavigator::kMarkClipChange) {
+								m_clips.push_back({ m_nextClipId++, m_len, mk.clipInfo });
+								while (m_clips.size() > 16) {
+									m_clips.pop_front();
+								}
+								continue;
+							}
 							m_markers.push_back({ m_nextMarkerId++, m_len, mk.title90k, mk.dur90k, mk.playlist, mk.seq, mk.flags });
 						}
 						while (m_markers.size() > 64) {
@@ -229,6 +317,22 @@ HRESULT CBDNavStream::GetNextMarker(LONG afterId, LONG* pId, LONGLONG* pPos)
 		if (m.id > afterId) {
 			if (pId) *pId = m.id;
 			if (pPos) *pPos = (LONGLONG)m.pos;
+			return S_OK;
+		}
+	}
+	return S_FALSE;
+}
+
+HRESULT CBDNavStream::GetNextClipChange(LONG afterId, LONG* pId, LONGLONG* pPos, LPWSTR pszClipInfo, int cch)
+{
+	CAutoLock lockM(&m_csMarkers);
+	for (const auto& c : m_clips) {
+		if (c.id > afterId) {
+			if (pId) *pId = c.id;
+			if (pPos) *pPos = (LONGLONG)c.pos;
+			if (pszClipInfo && cch > 0) {
+				wcsncpy_s(pszClipInfo, cch, c.clipInfo, _TRUNCATE);
+			}
 			return S_OK;
 		}
 	}
@@ -278,45 +382,53 @@ HRESULT CBDNavStream::Read(PBYTE pbBuffer, DWORD dwBytesToRead, BOOL bAlign, LPD
 	DWORD len = dwBytesToRead;
 	BYTE* ptr = pbBuffer;
 
-	if (m_pos + len > m_len) {
-		m_SizeComplete = m_pos + len;
-		while (!m_bEndOfStream && !m_bSegmentEnd && m_len < m_SizeComplete && !m_EventComplete.Wait(5));
-		m_SizeComplete = 0;
+	for (;;) {
+		if (m_pos + len > m_len) {
+			m_SizeComplete = m_pos + len;
+			while (!m_bEndOfStream && !m_bSegmentEnd && m_len < m_SizeComplete && !m_EventComplete.Wait(5));
+			m_SizeComplete = 0;
 
-		if (m_bSegmentEnd && m_pos >= m_len && !m_bDrainedPosted) {
-			m_bDrainedPosted = TRUE;
-			CBDNavigator::Get().OnSegmentDrained();
-		}
-		if ((m_bEndOfStream || m_bSegmentEnd) && m_pos >= m_len) {
-			if (pdwBytesRead) {
-				*pdwBytesRead = 0;
+			if (m_bSegmentEnd && m_pos >= m_len && !m_bDrainedPosted) {
+				m_bDrainedPosted = TRUE;
+				CBDNavigator::Get().OnSegmentDrained();
 			}
-			return E_FAIL;
+			if ((m_bEndOfStream || m_bSegmentEnd) && m_pos >= m_len) {
+				if (pdwBytesRead) {
+					*pdwBytesRead = 0;
+				}
+				return E_FAIL;
+			}
 		}
-	}
 
-	CAutoLock cAutoLock(&m_csLock);
-	CAutoLock cPacketLock(&m_csPacketsLock);
+		CAutoLock cAutoLock(&m_csLock);
+		CAutoLock cPacketLock(&m_csPacketsLock);
 
-	auto it = m_packets.cbegin();
-	while (it != m_packets.cend() && len > 0) {
-		const auto& p = *it++;
-		if (p.m_start <= m_pos && m_pos < p.m_end) {
-			const DWORD size = (DWORD)std::min<ULONGLONG>(len, p.m_end - m_pos);
-			memcpy(ptr, &p.m_buff.get()[m_pos - p.m_start], size);
-			m_pos += size;
-			ptr += size;
-			len -= size;
+		if (m_pos + len > m_len && !m_bEndOfStream && !m_bSegmentEnd) {
+			// the unread data was dropped after a user jump while we were waiting: wait for the new data
+			// (a short read here would end the splitter's demux loop -> end of stream)
+			continue;
 		}
+
+		auto it = m_packets.cbegin();
+		while (it != m_packets.cend() && len > 0) {
+			const auto& p = *it++;
+			if (p.m_start <= m_pos && m_pos < p.m_end) {
+				const DWORD size = (DWORD)std::min<ULONGLONG>(len, p.m_end - m_pos);
+				memcpy(ptr, &p.m_buff.get()[m_pos - p.m_start], size);
+				m_pos += size;
+				ptr += size;
+				len -= size;
+			}
+		}
+
+		if (pdwBytesRead) {
+			*pdwBytesRead = (DWORD)(ptr - pbBuffer);
+		}
+
+		CheckBuffer();
+
+		return len == dwBytesToRead ? E_FAIL : (len > 0 ? S_FALSE : S_OK);
 	}
-
-	if (pdwBytesRead) {
-		*pdwBytesRead = (DWORD)(ptr - pbBuffer);
-	}
-
-	CheckBuffer();
-
-	return len == dwBytesToRead ? E_FAIL : (len > 0 ? S_FALSE : S_OK);
 }
 
 LONGLONG CBDNavStream::Size(LONGLONG* pSizeAvailable)
@@ -359,6 +471,27 @@ CBDNavReader::CBDNavReader(IUnknown* pUnk, HRESULT* phr)
 CBDNavReader::~CBDNavReader()
 {
 	CBDNavigator::Get().ClearReader(this);
+}
+
+STDMETHODIMP CBDNavReader::ShiftStreamTime(REFERENCE_TIME rtDelta)
+{
+	m_rtLastStreamTime = 0;
+	CBDNavigator::Get().ShiftStreamTimes(rtDelta);
+	return S_OK;
+}
+
+STDMETHODIMP CBDNavReader::ClipChangeDone(LONG id, HRESULT hr)
+{
+	CBDNavigator::Get().OnClipChangeDone(hr);
+	return S_OK;
+}
+
+STDMETHODIMP CBDNavReader::Log(LPCWSTR line)
+{
+	if (line && InterlockedDecrement(&m_nLogBudget) >= 0) {
+		BDNavLog(line);
+	}
+	return S_OK;
 }
 
 REFERENCE_TIME CBDNavReader::GetStreamTimeNow()

@@ -181,7 +181,7 @@ static CString GetLogFile()
 		rotated = true;
 		WIN32_FILE_ATTRIBUTE_DATA fad = {};
 		if (::GetFileAttributesExW(logfile, GetFileExInfoStandard, &fad)
-				&& (((ULONGLONG)fad.nFileSizeHigh << 32) | fad.nFileSizeLow) > 2 * 1024 * 1024) {
+				&& (((ULONGLONG)fad.nFileSizeHigh << 32) | fad.nFileSizeLow) > 5 * 1024 * 1024) {
 			const CString old = BDNavGetDataDir() + L"\\bdnav.old.log";
 			::DeleteFileW(old);
 			::MoveFileW(logfile, old);

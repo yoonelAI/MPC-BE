@@ -308,6 +308,7 @@
 #define ID_HELP_CHECKFORUPDATE          1032
 #define ID_NAVIGATE_SUBTITLES           1033
 #define ID_NAVIGATE_AUDIO               1034
+#define ID_NAVIGATE_BDREMOTE            1205
 #define ID_FILE_LOAD_AUDIO              1035
 #define ID_OSD_LOCAL_TIME               1036
 #define ID_OSD_FILE_NAME                1037

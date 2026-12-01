@@ -20,6 +20,24 @@ IBDNavSource : public IUnknown
 	STDMETHOD(GetNextMarker)(LONG afterId, LONG* pId, LONGLONG* pPos) PURE;   // S_OK if a marker with id > afterId exists
 	STDMETHOD(SetMarkerTime)(LONG id, REFERENCE_TIME rt) PURE;
 
-	// stream time of the end of the latest packet sent downstream (to know when a graph segment has played out)
-	STDMETHOD(SetDeliveredTime)(REFERENCE_TIME rt) PURE;
+	// stream times sent downstream: rtVideo = stop time of the latest VIDEO packet (read-ahead limit; the
+	// latest one, not the maximum: one packet with a bad time stamp must not stop the reading),
+	// rtMax = latest stop time of any packet (when a graph segment has played out)
+	STDMETHOD(SetDeliveredTime)(REFERENCE_TIME rtVideo, REFERENCE_TIME rtMax) PURE;
+
+	// diagnostics from the splitter -> bdnav.log (rate limited)
+	STDMETHOD(Log)(LPCWSTR line) PURE;
+
+	// clip boundaries inside one graph: the streams of the next clip differ (other audio codec, other
+	// audio / subtitle streams) but the graph can stay. From byte position *pPos on, the data belongs to
+	// the clip described by pszClipInfo (temp copy of BDMV\CLIPINF\xxxxx.clpi). S_OK if one with id > afterId exists.
+	STDMETHOD(GetNextClipChange)(LONG afterId, LONG* pId, LONGLONG* pPos, LPWSTR pszClipInfo, int cch) PURE;
+	// the splitter applied the clip change (S_OK) or cannot (failure: the navigation rebuilds the graph)
+	STDMETHOD(ClipChangeDone)(LONG id, HRESULT hr) PURE;
+	// bytes produced by the navigation so far (stream size available for reading)
+	STDMETHOD_(LONGLONG, GetAvailableBytes)() PURE;
+	// the splitter scans new data for streams (clip change): read ahead without the playback limits
+	STDMETHOD(SetDetecting)(BOOL bDetecting) PURE;
+	// the graph was stopped / seeked (stream time restarted): stream times so far move by rtDelta
+	STDMETHOD(ShiftStreamTime)(REFERENCE_TIME rtDelta) PURE;
 };

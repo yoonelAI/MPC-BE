@@ -169,6 +169,11 @@ void CBaseSplitterParserOutputPin::HandlePacket(std::unique_ptr<CPacket>& p)
 
 HRESULT CBaseSplitterParserOutputPin::DeliverPacket(std::unique_ptr<CPacket> p)
 {
+	if (p && p->bBDNavMark) {
+		// BDMenu: the parsers build new packets (the flag would be lost) -> the next timed output packet reports the marker
+		m_nBDNavMarkPending = p->nBDNavMarkArm;
+		p->bBDNavMark = false;
+	}
 	if (p && p->pmt) {
 		if (*((CMediaType*)p->pmt) != m_mt) {
 			SetMediaType((CMediaType*)p->pmt);

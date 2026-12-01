@@ -37,7 +37,12 @@ class CBDNavStream
 	volatile BOOL       m_bEndOfStream = FALSE;
 	volatile BOOL       m_bSegmentEnd = FALSE;   // format change: no more data for this graph
 	volatile BOOL       m_bDrainedPosted = FALSE;
-	volatile LONGLONG   m_rtDelivered = -1;
+	volatile LONGLONG   m_rtDelivered = -1;      // latest video stop time (read-ahead limit)
+	volatile LONGLONG   m_rtDeliveredMax = -1;   // latest stop time of any stream
+	volatile LONG       m_bAheadLogged = 0;
+public:
+	volatile BOOL       m_bDetecting = FALSE;   // splitter scans for streams: no read-ahead limits
+private:
 
 	volatile LONG       m_flushGen = 0;
 	volatile LONGLONG   m_flushPos = 0;
@@ -54,8 +59,17 @@ class CBDNavStream
 	std::deque<CMarker> m_markers;
 	LONG                m_nextMarkerId = 1;
 
+	struct CClipChange {
+		LONG      id;
+		ULONGLONG pos;
+		CString   clipInfo;
+	};
+	std::deque<CClipChange> m_clips;   // under m_csMarkers
+	LONG                m_nextClipId = 1;
+
 	void Append(const BYTE* buff, UINT len);
 	ULONGLONG GetPacketsSize();
+	ULONGLONG GetUnreadSize();
 	void CheckBuffer();
 	void EmptyBuffer();
 	void TruncateUnread();
@@ -86,8 +100,12 @@ public:
 	LONG GetFlushGeneration(LONGLONG* pPos) { if (pPos) *pPos = m_flushPos; return m_flushGen; }
 	HRESULT GetNextMarker(LONG afterId, LONG* pId, LONGLONG* pPos);
 	HRESULT SetMarkerTime(LONG id, REFERENCE_TIME rt);
-	void SetDelivered(REFERENCE_TIME rt) { m_rtDelivered = rt; }
-	REFERENCE_TIME GetDelivered() const { return m_rtDelivered; }
+	HRESULT GetNextClipChange(LONG afterId, LONG* pId, LONGLONG* pPos, LPWSTR pszClipInfo, int cch);
+	LONGLONG GetLength() { CAutoLock cPacketLock(&m_csPacketsLock); return (LONGLONG)m_len; }
+	void SetDelivered(REFERENCE_TIME rtVideo, REFERENCE_TIME rtMax);
+	// end of the delivered data (played-out check): latest stop time, at most 1 s after the latest video
+	REFERENCE_TIME GetDelivered() const;
+	REFERENCE_TIME GetDeliveredVideo() const { return m_rtDelivered >= 0 ? m_rtDelivered : m_rtDeliveredMax; }
 	bool IsDrained() const { return !!m_bDrainedPosted; }
 	DWORD Alignment() override;
 	void Lock() override;
@@ -103,12 +121,18 @@ class __declspec(uuid("6B1C2A51-8E1F-4C55-9D2B-BD0A7E11C0DE"))
 	CBDNavStream m_stream;
 	CStringW     m_fn;
 	REFERENCE_TIME m_rtLastStreamTime = 0;
+	volatile LONG  m_nLogBudget = 400;
 
 public:
 	CBDNavReader(IUnknown* pUnk, HRESULT* phr);
 	~CBDNavReader();
 
 	REFERENCE_TIME GetStreamTimeNow();
+	bool IsRunningNow() const { return m_State == State_Running; }
+	// diagnostics: delivered (demuxed) video stop time, same value the read-ahead throttle itself
+	// compares against GetStreamTimeNow() -- lets a log line show whether delivery is advancing
+	// (buffer still healthy) or stuck (the renderer is actually starved) during a slow-read window.
+	REFERENCE_TIME GetDeliveredVideoNow() { return m_stream.GetDeliveredVideo(); }
 
 	DECLARE_IUNKNOWN
 	STDMETHODIMP NonDelegatingQueryInterface(REFIID riid, void** ppv);
@@ -127,7 +151,13 @@ public:
 	STDMETHODIMP_(LONG) GetFlushGeneration(LONGLONG* pFlushPos) { return m_stream.GetFlushGeneration(pFlushPos); }
 	STDMETHODIMP GetNextMarker(LONG afterId, LONG* pId, LONGLONG* pPos) { return m_stream.GetNextMarker(afterId, pId, pPos); }
 	STDMETHODIMP SetMarkerTime(LONG id, REFERENCE_TIME rt) { return m_stream.SetMarkerTime(id, rt); }
-	STDMETHODIMP SetDeliveredTime(REFERENCE_TIME rt) { m_stream.SetDelivered(rt); return S_OK; }
+	STDMETHODIMP SetDeliveredTime(REFERENCE_TIME rtVideo, REFERENCE_TIME rtMax) { m_stream.SetDelivered(rtVideo, rtMax); return S_OK; }
+	STDMETHODIMP Log(LPCWSTR line);
+	STDMETHODIMP GetNextClipChange(LONG afterId, LONG* pId, LONGLONG* pPos, LPWSTR pszClipInfo, int cch) { return m_stream.GetNextClipChange(afterId, pId, pPos, pszClipInfo, cch); }
+	STDMETHODIMP ClipChangeDone(LONG id, HRESULT hr);
+	STDMETHODIMP_(LONGLONG) GetAvailableBytes() { return m_stream.GetLength(); }
+	STDMETHODIMP SetDetecting(BOOL bDetecting) { m_stream.m_bDetecting = bDetecting; return S_OK; }
+	STDMETHODIMP ShiftStreamTime(REFERENCE_TIME rtDelta);
 
 	// graph segment played out: all data read and the stream time passed the last delivered sample
 	bool IsPlayedOut();

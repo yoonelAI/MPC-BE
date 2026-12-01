@@ -162,6 +162,8 @@ int wmain(int argc, wchar_t** argv)
 	CreateDirectoryW(g_out, NULL);
 	wchar_t st[MAX_PATH];
 	swprintf(st, MAX_PATH, L"%ls\\storage", g_out);
+	/* BDNAVTEST_STORAGE: use an existing BD-J storage (e.g. a copy of the player's, for resume tests) */
+	if (_wgetenv(L"BDNAVTEST_STORAGE") && *_wgetenv(L"BDNAVTEST_STORAGE")) wcsncpy(st, _wgetenv(L"BDNAVTEST_STORAGE"), MAX_PATH - 1);
 
 	printf("bdnavtest: api %d, %s\n", bdnav_api_version(), bdnav_lib_version());
 	if (bdnav_api_version() != BDNAV_API_VERSION) { printf("RESULT: FAIL api version\n"); return 2; }
@@ -194,7 +196,42 @@ int wmain(int argc, wchar_t** argv)
 		{ 110, BDNAV_KEY_ROOT_MENU, "ROOT_MENU" },
 	};
 	int nacts = sizeof(acts) / sizeof(acts[0]), ai = 0;
+	/* BDNAVTEST_SCRIPT: file with lines "<seconds> <KEY>" (ENTER UP DOWN LEFT RIGHT POPUP ROOT_MENU RED GREEN YELLOW BLUE 0-9) */
+	static ACT sacts[64];
+	static char stags[64][16];
+	double stat_step = 10;
+	if (_wgetenv(L"BDNAVTEST_SCRIPT")) {
+		FILE* sf = _wfopen(_wgetenv(L"BDNAVTEST_SCRIPT"), L"r");
+		int n = 0;
+		char line[128];
+		while (sf && n < 64 && fgets(line, sizeof(line), sf)) {
+			double t; char k[16];
+			if (sscanf(line, "%lf %15s", &t, k) != 2) continue;
+			uint32_t key = 0xFFFFFFFF;
+			if (!strcmp(k, "ENTER")) key = BDNAV_KEY_ENTER; else if (!strcmp(k, "UP")) key = BDNAV_KEY_UP;
+			else if (!strcmp(k, "DOWN")) key = BDNAV_KEY_DOWN; else if (!strcmp(k, "LEFT")) key = BDNAV_KEY_LEFT;
+			else if (!strcmp(k, "RIGHT")) key = BDNAV_KEY_RIGHT; else if (!strcmp(k, "POPUP")) key = BDNAV_KEY_POPUP;
+			else if (!strcmp(k, "ROOT_MENU")) key = BDNAV_KEY_ROOT_MENU; else if (!strcmp(k, "RED")) key = BDNAV_KEY_RED;
+			else if (!strcmp(k, "GREEN")) key = BDNAV_KEY_GREEN; else if (!strcmp(k, "YELLOW")) key = BDNAV_KEY_YELLOW;
+			else if (!strcmp(k, "BLUE")) key = BDNAV_KEY_BLUE; else if (k[0] >= '0' && k[0] <= '9' && !k[1]) key = BDNAV_KEY_0 + (k[0] - '0');
+			if (key == 0xFFFFFFFF) continue;
+			strcpy(stags[n], k);
+			sacts[n].t = t; sacts[n].key = key; sacts[n].tag = stags[n];
+			n++;
+		}
+		if (sf) fclose(sf);
+		printf("[info] script: %d actions\n", n);
+		memcpy(acts, sacts, sizeof(ACT) * (n < (int)(sizeof(acts) / sizeof(acts[0])) ? n : (int)(sizeof(acts) / sizeof(acts[0]))));
+		nacts = n < (int)(sizeof(acts) / sizeof(acts[0])) ? n : (int)(sizeof(acts) / sizeof(acts[0]));
+		stat_step = 2;
+	}
 	static uint8_t buf[6144 * 16];
+	/* BDNAVTEST_DUMP: write the TS data to this file (byte positions in the event lines: "@<bytes>") */
+	FILE* dumpf = NULL;
+	if (_wgetenv(L"BDNAVTEST_DUMP") && *_wgetenv(L"BDNAVTEST_DUMP")) {
+		dumpf = _wfopen(_wgetenv(L"BDNAVTEST_DUMP"), L"wb");
+		printf("[info] dump: %s\n", dumpf ? "on" : "FAILED");
+	}
 	double anchor_w = -1, shot_at = -1, next_stat = 5, last_auto = 0;
 	uint64_t anchor_t = 0, total = 0;
 	long jumps = 0, still_time = 0, idle = 0;
@@ -205,13 +242,13 @@ int wmain(int argc, wchar_t** argv)
 		uint32_t flags = 0;
 		int r = bdnav_read_ex(g_nav, buf, sizeof(buf), &ev, &flags);
 		if (r < 0) { printf("[%7.2f] read error %d\n", now_s(), r); Sleep(50); }
-		if (r > 0) total += (unsigned)r;
+		if (r > 0) { if (dumpf) fwrite(buf, 1, (size_t)r, dumpf); total += (unsigned)r; }
 		if (flags & BDNAV_READ_POS_JUMP) { jumps++; if (jumps <= 30) printf("[jump %7.2f] position jump (event %s)\n", now_s(), ev.event < 34 ? g_ev_names[ev.event] : "?"); }
 		for (int guard = 0; ev.event != BDNAV_EV_NONE && guard < 64; guard++) {
 			if (ev.event == BDNAV_EV_STILL_TIME) still_time++;
 			else if (ev.event == BDNAV_EV_IDLE) idle++;
 			else if (ev.event != BDNAV_EV_PLAYMARK) {
-				printf("[ev %7.2f] %-16s %u (%.1f MB)", now_s(), ev.event < 34 ? g_ev_names[ev.event] : "?", ev.param, total / 1048576.0);
+				printf("[ev %7.2f] %-16s %u (%.1f MB) @%llu r=%d", now_s(), ev.event < 34 ? g_ev_names[ev.event] : "?", ev.param, total / 1048576.0, (unsigned long long)total, r);
 				if (ev.event == BDNAV_EV_TITLE) printf(" kind=%d", bdnav_get_title_kind(g_nav, ev.param));
 				printf("\n");
 			}
@@ -234,13 +271,14 @@ int wmain(int argc, wchar_t** argv)
 		if (shot_at > 0 && now_s() >= shot_at) { save_shot(shot_tag); shot_at = -1; g_changed = 0; last_auto = now_s(); }
 		else if (g_changed && now_s() - last_auto > 3) { save_shot("auto"); g_changed = 0; last_auto = now_s(); }
 		if (now_s() >= next_stat) {
-			next_stat += 10;
+			next_stat += stat_step;
 			dump_log();
 			printf("[stat %7.2f] read=%.1f MB t=%.1fs flushes=%ld (argb %ld) partial=%ld full=%ld copied=%.1f Mpx mismatch=%ld still_time=%ld idle=%ld jvm=%d\n",
 			       now_s(), total / 1048576.0, bdnav_tell_time(g_nav) / 90000.0, g_flushes, g_argb_flushes, g_partial, g_full,
 			       g_copied_px / 1e6, g_mismatch_frames, still_time, idle, bdnav_bdj_started(g_nav));
 		}
 	}
+	if (dumpf) fclose(dumpf);
 	dump_log();
 	printf("SUMMARY: flushes=%ld argb=%ld partial=%ld full=%ld empty_dirty=%ld copied_Mpx=%.1f full_equiv_Mpx=%.1f mismatch_frames=%ld jumps=%ld jvm=%d read=%.0fMB shots=%d\n",
 	       g_flushes, g_argb_flushes, g_partial, g_full, g_empty_dirty, g_copied_px / 1e6, g_flushes * (double)g_w * g_h / 1e6, g_mismatch_frames, jumps,

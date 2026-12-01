@@ -63,6 +63,9 @@ class CBaseSplitterFilter
 	std::list<std::unique_ptr<CBaseSplitterOutputPin>> m_pRetiredOutputs;
 
 protected:
+	// BDMenu: the next packet of this track carries a new media type (in-band format change)
+	void SetNewMediaType(DWORD TrackNumber, const CMediaType& mt) { CAutoLock cAutoLock(&m_csmtnew); m_mtnew[TrackNumber] = mt; }
+
 	CHdmvClipInfo::CPlaylist m_Items;
 	CStringW m_fn;
 
@@ -111,7 +114,39 @@ protected:
 	volatile LONGLONG m_rtResyncTo = INVALID_TIME; // BDMenu: re-time the next packet to this stream time
 	volatile LONG     m_nBDNavMarkArm = 0;              // BDMenu: armed time marker id
 	volatile LONGLONG m_rtBDNavLastOut = INVALID_TIME;  // BDMenu: latest stop time sent downstream
-	virtual void OnBDNavDelivered(REFERENCE_TIME rt) {}  // BDMenu: called by the output pins after each delivered packet
+	virtual void OnBDNavDelivered(REFERENCE_TIME rtVideo, REFERENCE_TIME rtMax) {}  // BDMenu: called by the output pins after each delivered packet
+	virtual void OnBDNavLog(LPCWSTR line) {}           // BDMenu: diagnostics -> bdnav.log
+	// BDMenu diagnostics: total bytes the navigation has produced so far (same counter the disc I/O
+	// stall log uses), so a subtitle-lag/jump log line can carry the identical MB figure and a human
+	// reading bdnav.log can line the two up without guessing from wall-clock proximity. -1 = unknown.
+	virtual LONGLONG OnBDNavAvailableBytes() { return -1; }
+	volatile LONGLONG m_rtBDNavLastVideo = INVALID_TIME; // BDMenu: stop time of the latest video packet
+	// BDMenu: navigation stream time stamps are continued in the demux thread (byte order): every clip
+	// boundary (time stamp jump) opens an epoch with one offset for all tracks; a track switches to the
+	// next epoch when it reaches the new clip itself (audio / video cross the boundary at different times)
+	// The navigation reports every clip boundary / disc seek (byte position): the demuxer counts them
+	// (m_nBDNavEpochSeq, stored in each packet) and each epoch gets one offset for all tracks, so that
+	// the new clip continues right after the audio / video sent so far.
+	bool m_bBDNavTiming = false;
+	volatile LONG m_nBDNavEpochSeq = 0;                 // epoch of the packets demuxed now
+	std::map<LONG, REFERENCE_TIME> m_BDNavEpochOff;     // epoch -> offset
+	REFERENCE_TIME m_rtBDNavAVEnd = INVALID_TIME;       // latest audio / video output time
+	std::map<DWORD, LONG> m_BDNavTrackSeq;              // diagnostics: epoch each track is in
+	// diagnostics: per-track continuity at clip boundaries (subtitle lengthening investigation).
+	// Tracks whether a track's own time stamps move backward or jump unusually far right after a
+	// clip change -- a PG (subtitle) track delayed behind video/audio by a disc read stall is the
+	// current suspect for the "stretched subtitle" glitch; this never changes behavior, logging only.
+	std::map<DWORD, REFERENCE_TIME> m_BDNavTrackLastRT;
+	int m_nBDNavGapTraceBudget = 120;
+	// diagnostics: periodic (not threshold-triggered) sample of how far a subtitle track's own
+	// last time stamp trails the audio/video read-ahead -- shows the TREND leading up to a jump
+	// (a creeping backlog vs a sudden one), which the jump log alone cannot distinguish.
+	DWORD m_dwBDNavLagLogTick = 0;
+	int m_nBDNavLagTraceBudget = 120;
+	bool m_bBDNavRestart = false;                       // demux loop restarted (graph stopped / seeked)
+	virtual void OnBDNavTimeShift(REFERENCE_TIME rtDelta) {}
+	int m_nBDNavTraceBudget = 120;
+	void BDNavTimePacket(CPacket* p, CBaseSplitterOutputPin* pPin);
 	volatile LONGLONG m_rtBDNavMarkTime = INVALID_TIME; // BDMenu: stream time of the first marked packet
 	std::list<DWORD>  m_BDNavMarkTagged;
 

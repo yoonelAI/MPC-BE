@@ -66,6 +66,12 @@ public:
 	BOOL		m_bAudioEnable = FALSE;
 	BOOL		m_bSubtitleEnable = FALSE;
 
+	// BDMenu: "RC" button (on-screen remote panel for BD-J discs)
+	int			m_nBDRemoteImgOn = -1;
+	int			m_nBDRemoteImgOff = -1;
+	int			m_nBDRemoteImgShown = -2;
+	void		UpdateBDRemoteButton();
+
 	CPlayerToolBar(CMainFrame* pMainFrame);
 	virtual ~CPlayerToolBar();
 
@@ -86,6 +92,7 @@ private:
 	bool IsMuted();
 	void SetMute(bool fMute = true);
 	int getHitButtonIdx(CPoint point);
+	void AddBDRemoteImages(bool bDark);
 
 protected:
 	virtual BOOL PreCreateWindow(CREATESTRUCT& cs);

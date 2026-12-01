@@ -728,6 +728,9 @@ public:
 	int				iSmartSeekSize;
 	int				iSmartSeekVR;
 	bool			fChapterMarker;
+	bool			bBDRemotePanel;   // BDMenu: on-screen remote panel for BD-J discs
+	int				nBDRemotePosX;    // panel centre x, permille of the video area
+	int				nBDRemotePosY;    // panel top, permille of the video area
 	bool			fFlybar;
 	int				iPlsFontPercent;
 	int				iToolbarSize;

@@ -58,6 +58,10 @@ public:
 	void LoadLogo();
 	CSize GetLogoSize() const;
 
+	// BDMenu: "please wait" cover while a BD-J disc boots (see CMainFrame::StartBDJLoadingAnim)
+	CRect GetBDJLoadingRect() const;
+	void  DrawBDJLoading(CDC& dc);
+
 	void ClearResizedImage();
 
 protected:

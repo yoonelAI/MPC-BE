@@ -24,6 +24,7 @@
 #include "DSUtil/DSUtil.h"
 #include "StreamSwitcher.h"
 #include <clsids.h>
+#include <IBDNavSource.h>
 
 #define BLOCKSTREAM
 
@@ -46,6 +47,25 @@
 	if(_fs == State_Running && _pMS) \
 		_pMC->Run(); \
 
+
+// BDMenu: a Blu-ray navigation graph cannot be seeked (the stream time would restart while the
+// navigation continues): the splitter switches streams in the running graph itself
+static bool IsBDNavGraph(IFilterGraph* pGraph)
+{
+	if (!pGraph) {
+		return false;
+	}
+	CComPtr<IEnumFilters> pEF;
+	if (FAILED(pGraph->EnumFilters(&pEF)) || !pEF) {
+		return false;
+	}
+	for (CComPtr<IBaseFilter> pBF; S_OK == pEF->Next(1, &pBF, nullptr); pBF.Release()) {
+		if (CComQIPtr<IBDNavSource> pNav = pBF.p) {
+			return true;
+		}
+	}
+	return false;
+}
 
 //
 // CStreamSwitcherPassThru
@@ -1668,7 +1688,21 @@ STDMETHODIMP CStreamSwitcherFilter::Enable(long lIndex, DWORD dwFlags)
 		return E_NOTIMPL;
 	}
 
-	PauseGraph;
+	const bool bBDNav = IsBDNavGraph(m_pGraph);
+	CComQIPtr<IMediaControl> _pMC(m_pGraph);
+	OAFilterState _fs = -1;
+	if (_pMC) {
+		_pMC->GetState(1000, &_fs);
+	}
+	if (_fs == State_Running && !bBDNav) {
+		_pMC->Pause();
+	}
+	HRESULT _hr = E_FAIL;
+	CComQIPtr<IMediaSeeking> _pMS((IUnknown*)(INonDelegatingUnknown*)m_pGraph);
+	LONGLONG _rtNow = 0;
+	if (_pMS && !bBDNav) {
+		_hr = _pMS->GetCurrentPosition(&_rtNow);
+	}
 
 	long i = 0;
 	CStreamSwitcherInputPin* pNewInputPin = nullptr;
@@ -1717,7 +1751,9 @@ STDMETHODIMP CStreamSwitcherFilter::Enable(long lIndex, DWORD dwFlags)
 		pSSF->Enable(i, dwFlags);
 	}
 
-	ResumeGraph;
+	if (!bBDNav) {
+		ResumeGraph;
+	}
 
 	return S_OK;
 }

@@ -112,6 +112,7 @@
     <ClCompile Include="BDNav\BDNavigator.cpp" />
     <ClCompile Include="BDNav\BDNavLib.cpp" />
     <ClCompile Include="BDNav\BDNavReader.cpp" />
+    <ClCompile Include="BDNav\BDRemotePanel.cpp" />
     <ClCompile Include="DiskImage.cpp" />
     <ClCompile Include="FileDialogs.cpp" />
     <ClCompile Include="filters\ChaptersSouce.cpp" />
@@ -253,6 +254,7 @@
     <ClInclude Include="BDNav\BDNavigator.h" />
     <ClInclude Include="BDNav\BDNavLib.h" />
     <ClInclude Include="BDNav\BDNavReader.h" />
+    <ClInclude Include="BDNav\BDRemotePanel.h" />
     <ClInclude Include="BDNav\bdnav_api.h" />
     <ClInclude Include="DiskImage.h" />
     <ClInclude Include="FileDialogs.h" />

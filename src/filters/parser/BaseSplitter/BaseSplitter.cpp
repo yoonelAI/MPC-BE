@@ -294,6 +294,160 @@ DWORD CBaseSplitterFilter::ThreadProc()
 	return 0;
 }
 
+void CBaseSplitterFilter::BDNavTimePacket(CPacket* p, CBaseSplitterOutputPin* pPin)
+{
+	// BDMenu, demux thread, p->rtStart valid
+	constexpr REFERENCE_TIME kFrame = 417083; // one 23.976 fps frame: gap after the previous clip's last picture
+	const REFERENCE_TIME raw = p->rtStart;
+	const LONG seq = p->nBDNavEpoch;
+
+	LONGLONG resync = InterlockedExchange64(&m_rtResyncTo, INVALID_TIME);
+	if (m_bBDNavRestart) {
+		// the graph was stopped / seeked: its stream time restarts at 0 -> so does the data
+		m_bBDNavRestart = false;
+		resync = INVALID_TIME;
+		REFERENCE_TIME oldOff = INVALID_TIME;
+		const auto itOld = m_BDNavEpochOff.find(seq);
+		if (itOld != m_BDNavEpochOff.end()) {
+			oldOff = itOld->second;
+		} else if (!m_BDNavEpochOff.empty()) {
+			oldOff = m_BDNavEpochOff.rbegin()->second;
+		}
+		m_BDNavEpochOff.clear();
+		// diagnostics: the jump-trace baseline is tied to the old position too -- a stale value here
+		// would misreport the position change itself as a "jump" on every track, including non-subtitle ones
+		m_BDNavTrackLastRT.clear();
+		m_BDNavEpochOff[seq] = -raw;
+		m_rtBDNavAVEnd = INVALID_TIME;
+		m_rtBDNavLastOut = INVALID_TIME;
+		m_rtBDNavLastVideo = INVALID_TIME;
+		if (oldOff != INVALID_TIME) {
+			const REFERENCE_TIME delta = -raw - oldOff;
+			CString m;
+			m.Format(L"splitter: graph restarted (stop / seek): stream times move by %.3f s", delta / 1e7);
+			OnBDNavLog(m);
+			OnBDNavTimeShift(delta);
+		}
+	}
+	if (resync != INVALID_TIME) {
+		// user jump (flushed): the new data continues at the current stream time
+		m_BDNavEpochOff.clear();
+		m_BDNavTrackLastRT.clear();   // same reason: old time stamps are from before the jump
+		m_BDNavEpochOff[seq] = resync - raw;
+		m_rtBDNavAVEnd = INVALID_TIME;
+	}
+
+	REFERENCE_TIME off;
+	const auto it = m_BDNavEpochOff.find(seq);
+	if (it != m_BDNavEpochOff.end()) {
+		off = it->second;
+	} else if (!m_BDNavEpochOff.empty() && seq < m_BDNavEpochOff.begin()->first) {
+		off = m_BDNavEpochOff.begin()->second;   // late packet of a clip before the resync
+	} else {
+		if (m_rtBDNavAVEnd == INVALID_TIME) {
+			// first timed packet of the graph starts at stream time 0 (the clips' own time stamps can start
+			// anywhere, e.g. 600 s: the renderer would wait that long)
+			off = m_BDNavEpochOff.empty() ? -raw : m_BDNavEpochOff.rbegin()->second;
+		} else {
+			// next clip / disc seek: right after the audio and video sent so far (B-frames: the latest
+			// packet is not the latest picture -> the maximum)
+			off = m_rtBDNavAVEnd + kFrame - raw;
+			CString m;
+			m.Format(L"splitter: clip %ld starts on track %u, time stamps from %.3f s, continues at %.3f s",
+				seq, p->TrackNumber, raw / 1e7, (raw + off) / 1e7);
+			OnBDNavLog(m);
+		}
+		m_BDNavEpochOff[seq] = off;
+		while (m_BDNavEpochOff.size() > 8) {
+			m_BDNavEpochOff.erase(m_BDNavEpochOff.begin());
+		}
+	}
+	p->rtStart += off;
+	p->rtStop  += off;
+
+	{
+		// diagnostics: a track enters another clip (epoch)
+		auto ts = m_BDNavTrackSeq.find(p->TrackNumber);
+		if ((ts == m_BDNavTrackSeq.end() || ts->second != seq) && m_nBDNavTraceBudget > 0) {
+			m_nBDNavTraceBudget--;
+			CString m;
+			m.Format(L"splitter: track %u in clip %ld: raw %.3f -> %.3f s (offset %.3f, a/v end %.3f)",
+				p->TrackNumber, seq, raw / 1e7, p->rtStart / 1e7, off / 1e7, m_rtBDNavAVEnd == INVALID_TIME ? -1.0 : m_rtBDNavAVEnd / 1e7);
+			OnBDNavLog(m);
+		}
+		m_BDNavTrackSeq[p->TrackNumber] = seq;
+	}
+
+	{
+		// diagnostics (subtitle lengthening investigation): does this track's own time stamp move
+		// backward, or jump unusually far forward, right after a clip change? A disc read stall during
+		// the boundary could leave one track (suspect: PG/subtitle, delivered independently of the
+		// video/audio pacing that sets the shared offset) delayed relative to the others, so the
+		// player could briefly be asked to show two overlapping or oddly-spaced subtitle frames.
+		// Logging only: does not change what is delivered or how.
+		const auto itLast = m_BDNavTrackLastRT.find(p->TrackNumber);
+		const bool bSub = pPin->CurrentMediaType().majortype == MEDIATYPE_Subtitle;
+		if (itLast != m_BDNavTrackLastRT.end() && m_nBDNavGapTraceBudget > 0) {
+			const REFERENCE_TIME delta = p->rtStart - itLast->second;
+			// 1 s backward, or > 4 s forward in one packet: not normal frame-to-frame spacing
+			if (delta < -10000000LL || delta > 40000000LL) {
+				m_nBDNavGapTraceBudget--;
+				const LONGLONG avail = OnBDNavAvailableBytes();
+				CString mb;
+				if (avail >= 0) {
+					mb.Format(L", read %.1f MB", avail / 1048576.0);
+				}
+				CString m;
+				m.Format(L"splitter: track %u%s time stamp jump at clip %ld: %.3f s -> %.3f s (delta %.3f s)%s",
+					p->TrackNumber, bSub ? L" (subtitle)" : L"", seq, itLast->second / 1e7, p->rtStart / 1e7, delta / 1e7, mb.GetString());
+				OnBDNavLog(m);
+			}
+		}
+		// diagnostics: a periodic (not threshold-triggered) subtitle-lag sample -- how far this
+		// track's own last time stamp trails the audio/video read-ahead right now -- captured once
+		// every ~2 s per track so the log shows the lag building up (or not) before any jump fires.
+		if (bSub && m_rtBDNavAVEnd != INVALID_TIME && m_nBDNavLagTraceBudget > 0) {
+			const DWORD now = ::GetTickCount();
+			if (!m_dwBDNavLagLogTick || now - m_dwBDNavLagLogTick >= 2000) {
+				m_dwBDNavLagLogTick = now;
+				m_nBDNavLagTraceBudget--;
+				const REFERENCE_TIME lag = m_rtBDNavAVEnd - p->rtStart;   // positive = subtitle behind A/V
+				const LONGLONG avail = OnBDNavAvailableBytes();
+				CString mb;
+				if (avail >= 0) {
+					mb.Format(L", read %.1f MB", avail / 1048576.0);
+				}
+				CString m;
+				m.Format(L"splitter: subtitle track %u lag vs A/V: %.3f s (subtitle at %.3f s, A/V at %.3f s)%s",
+					p->TrackNumber, lag / 1e7, p->rtStart / 1e7, m_rtBDNavAVEnd / 1e7, mb.GetString());
+				OnBDNavLog(m);
+			}
+		}
+		m_BDNavTrackLastRT[p->TrackNumber] = p->rtStart;
+	}
+
+	// time marker: the first timed packet after it
+	if (m_nBDNavMarkArm) {
+		InterlockedCompareExchange64(&m_rtBDNavMarkTime, p->rtStart, INVALID_TIME);
+	}
+
+	// read-ahead limit / played-out check: what was demuxed (includes the output queues)
+	const CMediaType& mt = pPin->CurrentMediaType();
+	const bool bVideo = mt.majortype == MEDIATYPE_Video && mt.subtype != MEDIASUBTYPE_DVD_SUBPICTURE;
+	if (bVideo) {
+		m_rtBDNavLastVideo = p->rtStart;
+	}
+	if (bVideo || mt.majortype == MEDIATYPE_Audio) {
+		if (m_rtBDNavAVEnd == INVALID_TIME || p->rtStart > m_rtBDNavAVEnd) {
+			m_rtBDNavAVEnd = p->rtStart;
+		}
+	}
+	if (m_rtBDNavLastOut == INVALID_TIME || p->rtStart > m_rtBDNavLastOut) {
+		m_rtBDNavLastOut = p->rtStart;
+	}
+	OnBDNavDelivered(m_rtBDNavLastVideo, m_rtBDNavLastOut);
+}
+
 HRESULT CBaseSplitterFilter::DeliverPacket(std::unique_ptr<CPacket> p)
 {
 	HRESULT hr = S_FALSE;
@@ -311,9 +465,12 @@ HRESULT CBaseSplitterFilter::DeliverPacket(std::unique_ptr<CPacket> p)
 
 		ASSERT(p->rtStart <= p->rtStop);
 
-		if (m_nBDNavMarkArm && !Contains(m_BDNavMarkTagged, p->TrackNumber)) {
+		if (m_bBDNavTiming) {
+			BDNavTimePacket(p.get(), pPin);
+		} else if (m_nBDNavMarkArm && !Contains(m_BDNavMarkTagged, p->TrackNumber)) {
 			m_BDNavMarkTagged.push_back(p->TrackNumber);
 			p->bBDNavMark = true;
+			p->nBDNavMarkArm = m_nBDNavMarkArm;
 		}
 	}
 

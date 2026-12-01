@@ -28,6 +28,121 @@
 
 constexpr auto ID_GPU = 99999999;
 
+// BDMenu: "RC" (remote control) button: round direction pad, drawn like the buttons of toolbar.svg
+// (120 x 120 cell, same gradient). FILLID = "button" (normal) or "bluebtn" (panel on).
+static const char* const kBDRemoteSvg =
+	"<svg width=\"120\" height=\"120\" xmlns=\"http://www.w3.org/2000/svg\"><defs>"
+	"<linearGradient id=\"button\" x1=\"0%\" y1=\"0%\" x2=\"0%\" y2=\"100%\">"
+	"<stop offset=\"0%\" style=\"stop-color:#FFFFFF;stop-opacity:1\"/><stop offset=\"45%\" style=\"stop-color:#B4B4B4;stop-opacity:1\"/>"
+	"<stop offset=\"55%\" style=\"stop-color:#B4B4B4;stop-opacity:1\"/><stop offset=\"100%\" style=\"stop-color:#FFFFFF;stop-opacity:1\"/></linearGradient>"
+	"<linearGradient id=\"bluebtn\" x1=\"0%\" y1=\"0%\" x2=\"0%\" y2=\"100%\">"
+	"<stop offset=\"0%\" style=\"stop-color:#E0EEFF;stop-opacity:1\"/><stop offset=\"45%\" style=\"stop-color:#3C8CFF;stop-opacity:1\"/>"
+	"<stop offset=\"55%\" style=\"stop-color:#3C8CFF;stop-opacity:1\"/><stop offset=\"100%\" style=\"stop-color:#E0EEFF;stop-opacity:1\"/></linearGradient>"
+	"</defs>"
+	"<path fill=\"url(#FILLID)\" stroke=\"black\" stroke-width=\"1.25\" fill-rule=\"evenodd\" "
+	"d=\"M60,20 a40,40 0 1,1 0,80 a40,40 0 1,1 0,-80 z M60,41 a19,19 0 1,0 0,38 a19,19 0 1,0 0,-38 z\"/>"
+	"<circle cx=\"60\" cy=\"60\" r=\"13\" fill=\"url(#FILLID)\" stroke=\"black\" stroke-width=\"1.25\"/>"
+	"<path fill=\"#1E1E1E\" d=\"M60,24 l8,9 h-16 z M60,96 l8,-9 h-16 z M24,60 l9,-8 v16 z M96,60 l-9,-8 v16 z\"/>"
+	"</svg>";
+
+void CPlayerToolBar::AddBDRemoteImages(bool bDark)
+{
+	m_nBDRemoteImgOn = m_nBDRemoteImgOff = -1;
+	m_nBDRemoteImgShown = -2;
+
+	if (!m_imgListActive.GetSafeHandle() || !m_imgListDisabled.GetSafeHandle()
+			|| m_imgListActive.GetImageCount() != m_imgListDisabled.GetImageCount()) {
+		return;
+	}
+	int cx = 0, cy = 0;
+	if (!ImageList_GetIconSize(m_imgListActive.GetSafeHandle(), &cx, &cy) || cx <= 0 || cy <= 0) {
+		return;
+	}
+
+	// 0 = normal, 1 = on (blue), 2 = disabled (grey, like the disabled toolbar images)
+	auto make = [&](int kind) -> HBITMAP {
+		CStringA svg(kBDRemoteSvg);
+		svg.Replace("FILLID", kind == 1 ? "bluebtn" : "button");
+		CSvgImage img;
+		if (!img.Load(svg.GetBuffer())) {
+			return nullptr;
+		}
+		int w = cx, h = cy;
+		HBITMAP hbm = img.Rasterize(w, h);
+		if (!hbm) {
+			return nullptr;
+		}
+		if (w != cx || h != cy) {
+			DeleteObject(hbm);
+			return nullptr;
+		}
+		std::vector<BYTE> bits((size_t)w * h * 4);
+		if (GetBitmapBits(hbm, (LONG)bits.size(), bits.data())) {
+			for (size_t i = 0; i < bits.size(); i += 4) {
+				BYTE& b = bits[i];
+				BYTE& g = bits[i + 1];
+				BYTE& r = bits[i + 2];
+				BYTE& a = bits[i + 3];
+				if (kind == 2) {
+					const int l = (std::max({ r, g, b }) + std::min({ r, g, b })) / 2;
+					const BYTE v = (BYTE)std::min(255, (int)std::lround(l * 0.55));
+					r = g = b = bDark ? (BYTE)(v * a / 255) : v;
+				}
+				if (!bDark) {
+					// classic toolbar: masked image list -> opaque pixels on the magenta mask colour
+					if (a >= 96) {
+						a = 0;
+					} else {
+						b = 255; g = 0; r = 255; a = 0;
+					}
+				}
+			}
+			SetBitmapBits(hbm, (DWORD)bits.size(), bits.data());
+		}
+		return hbm;
+	};
+
+	HBITMAP hOn  = make(1);
+	HBITMAP hOff = make(0);
+	HBITMAP hDis = make(2);
+
+	if (hOn && hOff && hDis) {
+		const int base = m_imgListActive.GetImageCount();
+		auto add = [&](CImageList& il, HBITMAP hbm) {
+			return bDark ? ImageList_Add(il.GetSafeHandle(), hbm, nullptr) : ImageList_AddMasked(il.GetSafeHandle(), hbm, RGB(255, 0, 255));
+		};
+		const int a = add(m_imgListActive, hOn);
+		const int b = add(m_imgListActive, hOff);
+		const int c = add(m_imgListDisabled, hDis);
+		const int d = add(m_imgListDisabled, hDis);
+		if (a == base && b == base + 1 && c == base && d == base + 1) {
+			m_nBDRemoteImgOn  = a;
+			m_nBDRemoteImgOff = b;
+		}
+	}
+	for (HBITMAP h : { hOn, hOff, hDis }) {
+		if (h) {
+			DeleteObject(h);
+		}
+	}
+}
+
+void CPlayerToolBar::UpdateBDRemoteButton()
+{
+	if (!GetSafeHwnd()) {
+		return;
+	}
+	const int img = AfxGetAppSettings().bBDRemotePanel ? m_nBDRemoteImgOn : m_nBDRemoteImgOff;
+	if (img < 0 || img == m_nBDRemoteImgShown) {
+		return;
+	}
+	TBBUTTONINFOW bi = { sizeof(bi), TBIF_IMAGE };
+	bi.iImage = img;
+	if (GetToolBarCtrl().SetButtonInfo(ID_NAVIGATE_BDREMOTE, &bi)) {
+		m_nBDRemoteImgShown = img;
+	}
+}
+
 // CPlayerToolBar
 
 typedef HRESULT (__stdcall * SetWindowThemeFunct)(HWND hwnd, LPCWSTR pszSubAppName, LPCWSTR pszSubIdList);
@@ -151,6 +266,15 @@ void CPlayerToolBar::SwitchTheme()
 
 		SetMute(s.fMute);
 
+		// BDMenu: "RC" button after AUD / SUB (index 10)
+		{
+			TBBUTTON tbb = {};
+			tbb.iBitmap   = I_IMAGENONE;
+			tbb.idCommand = ID_NAVIGATE_BDREMOTE;
+			tbb.fsStyle   = BTNS_BUTTON;
+			tb.InsertButton(10, &tbb);
+		}
+
 		UINT styles[] = {
 			TBBS_CHECKGROUP, TBBS_CHECKGROUP,
 			TBBS_SEPARATOR,
@@ -158,6 +282,7 @@ void CPlayerToolBar::SwitchTheme()
 			TBBS_SEPARATOR,
 			TBBS_BUTTON,
 			TBBS_BUTTON,
+			TBBS_BUTTON, // BDMenu "RC"
 			TBBS_SEPARATOR,
 			TBBS_SEPARATOR,
 			TBBS_CHECKBOX,
@@ -358,8 +483,11 @@ void CPlayerToolBar::SwitchTheme()
 		CreateImageList(m_imgListDisabled, cmDisabled, std::size(cmDisabled));
 	}
 
+	AddBDRemoteImages(s.bUseDarkTheme);
+
 	tb.SetImageList(&m_imgListActive);
 	tb.SetDisabledImageList(&m_imgListDisabled);
+	UpdateBDRemoteButton();
 
 	if (::IsWindow(m_volctrl.GetSafeHwnd())) {
 		m_volctrl.Invalidate();
@@ -463,7 +591,7 @@ int CPlayerToolBar::GetVolume()
 
 int CPlayerToolBar::GetMinWidth()
 {
-	return m_nButtonHeight * 12 + 155 + m_nWidthIncrease;
+	return m_nButtonHeight * 13 + 155 + m_nWidthIncrease;
 }
 
 void CPlayerToolBar::SetVolume(int volume)
@@ -551,7 +679,7 @@ void CPlayerToolBar::OnCustomDraw(NMHDR *pNMHDR, LRESULT *pResult)
 		m_bGPUIconShow = false;
 	}
 
-	static const int sep[] = {2, 7, 10, 11};
+	static const int sep[] = {2, 7, 11, 12};
 
 	if (s.bUseDarkTheme) {
 		GRADIENT_RECT gr = { 0, 1 };
@@ -646,10 +774,10 @@ void CPlayerToolBar::OnCustomDraw(NMHDR *pNMHDR, LRESULT *pResult)
 
 			if (bGPUIconShow) {
 				CRect rSub;
-				GetItemRect(10, &rSub);
+				GetItemRect(11, &rSub);
 
 				CRect rVolume;
-				GetItemRect(12, &rVolume);
+				GetItemRect(13, &rVolume);
 
 				m_bGPUIconShow = false;
 				m_GPUIconRect.SetRectEmpty();
@@ -750,10 +878,10 @@ void CPlayerToolBar::OnInitialUpdate()
 	m_volctrl.MoveWindow(vr2);
 
 	SetButtonInfo(7, GetItemID(7), TBBS_SEPARATOR | TBBS_DISABLED, 48);
-	CRect r10, r12;
-	GetItemRect(10, &r10);
-	GetItemRect(12, &r12);
-	SetButtonInfo(11, GetItemID(11), TBBS_SEPARATOR | TBBS_DISABLED, vr2.left - r10.right - r12.Width());
+	CRect r11, r13;
+	GetItemRect(11, &r11);
+	GetItemRect(13, &r13);
+	SetButtonInfo(12, GetItemID(12), TBBS_SEPARATOR | TBBS_DISABLED, vr2.left - r11.right - r13.Width());
 }
 
 BOOL CPlayerToolBar::OnVolumeMute(UINT nID)
@@ -814,7 +942,7 @@ void CPlayerToolBar::OnMouseMove(UINT nFlags, CPoint point)
 
 	if (i == -1 || (GetButtonStyle(i) & (TBBS_SEPARATOR | TBBS_DISABLED))) {
 	} else {
-		if (i > 10 || i < 2 || i == 6 || (i < 10 && (m_pMainFrame->IsSomethingLoaded() || m_pMainFrame->IsD3DFullScreenMode()))) {
+		if (i > 11 || i < 2 || i == 6 || (i < 11 && (m_pMainFrame->IsSomethingLoaded() || m_pMainFrame->IsD3DFullScreenMode()))) {
 			::SetCursor(AfxGetApp()->LoadStandardCursor(IDC_HAND));
 		}
 	}
@@ -883,7 +1011,7 @@ void CPlayerToolBar::OnLButtonDown(UINT nFlags, CPoint point)
 			m_pMainFrame->PostMessageW(WM_NCLBUTTONDOWN, HTCAPTION, MAKELPARAM(point.x, point.y));
 		}
 	} else {
-		if (i > 10 || (i < 10 && (m_pMainFrame->IsSomethingLoaded() || m_pMainFrame->IsD3DFullScreenMode()))) {
+		if (i > 11 || (i < 11 && (m_pMainFrame->IsSomethingLoaded() || m_pMainFrame->IsD3DFullScreenMode()))) {
 			::SetCursor(AfxGetApp()->LoadStandardCursor(IDC_HAND));
 		}
 
@@ -958,6 +1086,10 @@ BOOL CPlayerToolBar::OnToolTipNotify(UINT id, NMHDR* pNMHDR, LRESULT* pResult)
 		break;
 	case ID_NAVIGATE_AUDIO:
 		s_strTipText = ResStr(IDS_AG_AUDIOLANG) + L" | " + ResStr(IDS_AG_OPTIONS);
+		break;
+	case ID_NAVIGATE_BDREMOTE:
+		s_strTipText = !m_pMainFrame->BDRemoteAvailable() ? BDRemoteText(BDREMOTE_TXT_TIP_NA)
+			: AfxGetAppSettings().bBDRemotePanel ? BDRemoteText(BDREMOTE_TXT_TIP_ON) : BDRemoteText(BDREMOTE_TXT_TIP_OFF);
 		break;
 	case ID_GPU:
 		s_strTipText = DXVAState::GetDescription();

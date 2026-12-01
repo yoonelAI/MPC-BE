@@ -40,6 +40,8 @@ public:
 
 	UINT32 Flag            = 0;
 	bool bBDNavMark        = false; // BDMenu: first timed packet after a navigation time marker
+	LONG nBDNavMarkArm     = 0;     // BDMenu: id of that marker
+	LONG nBDNavEpoch       = 0;     // BDMenu: clip (time stamp epoch) the packet was demuxed in
 
 	~CPacket();
 

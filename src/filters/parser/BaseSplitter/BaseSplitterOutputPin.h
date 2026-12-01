@@ -82,6 +82,7 @@ protected:
 	CPacketQueue m_queue;
 
 	HRESULT			m_hrDeliver	= S_OK;
+	LONG			m_nBDNavMarkPending = 0;   // BDMenu: a marked packet went into the parser (id), the next parsed packet reports it
 	REFERENCE_TIME	m_rtStart	= 0;
 
 	// override this if you need some second level stream specific demuxing (optional)

@@ -43,11 +43,13 @@ public:
 		int      playlist;
 		uint32_t seq;        // marker sequence number
 		uint32_t flags;      // kMark* (title kind when the data was read)
+		CString  clipInfo;   // kMarkClipChange: clip info file of the clip that starts here
 	};
 	static const uint32_t kMarkInteractive = 0x01;   // interactive title: no seek bar
 	static const uint32_t kMarkBDJ         = 0x02;
 	static const uint32_t kMarkTopMenu     = 0x04;
 	static const uint32_t kMarkMenuShow    = 0x08;   // BD-J menu appeared: show it when this data plays
+	static const uint32_t kMarkClipChange  = 0x10;   // other streams from here on, the graph stays (splitter switches decoders)
 
 	// source filter (graph / reader thread)
 	bool StartPlayback();
@@ -82,7 +84,30 @@ public:
 	static const WPARAM kNotifyRebuild = 2;
 	static const int    kReadSegmentEnd = -2;
 	static const WPARAM kNotifyDrained = 3;   // the last graph's data was read completely
+	static const WPARAM kNotifyStreams = 4;   // the running graph switched to a clip with other streams: sync audio / subtitles
+	// splitter thread: the clip change was applied (S_OK) or not (failure -> the graph is rebuilt)
+	void OnClipChangeDone(HRESULT hr);
+	// any thread: end the current graph now and build a new one at the read position (false: not possible)
+	bool RequestRebuild(LPCWSTR why);
+	// the graph was stopped / seeked: stream times of anchors etc. move by rtDelta
+	void ShiftStreamTimes(REFERENCE_TIME rtDelta);
+	// the disc navigation ended (read error / end of disc): a graph end of stream is real
+	bool IsNavEnded() const { return m_bNavEnded; }
+	// the running graph switched streams within the last 15 s (stall watchdog)
+	bool RecentSoftSwitch() const { const DWORD t = m_dwSoftSwitchTick; return t && ::GetTickCount() - t < 15000; }
 	void OnSegmentDrained() { if (m_hNotify) ::PostMessageW(m_hNotify, WM_BDNAV_NOTIFY, kNotifyDrained, 0); }
+	// diagnostics: same purpose as GetStreamTime() but for the OTHER side of the read-ahead throttle's
+	// comparison -- lets a "slow read" log line show whether delivered video time kept climbing through
+	// the gap (buffer healthy, no visible effect) or stayed flat (the renderer actually ran out of new
+	// frames -- a real, visible freeze). 0 when no reader is attached yet.
+	// (defined in the .cpp, like GetStreamTime(), because this header only forward-declares CBDNavReader)
+	REFERENCE_TIME GetDeliveredVideoTime();
+	// set by CChildView::OnPaint (via CMainFrame): whether the current BD-J loading-cover cycle has
+	// already painted at least one real (non-cover) frame. Used instead of GetStreamTime() > 0 to
+	// gate "hold the menu back until its data plays" for the very first menu that can appear while
+	// an intro clip (e.g. a studio splash) is still playing: GetStreamTime() is the DirectShow clock
+	// elapsed since Run(), which reads exactly 0 at that moment - the one time the guard matters most.
+	void SetRealPaintSeen(bool v) { m_bRealPaintSeen = v; }
 	bool IsRebuildPending() const { return m_bRebuildPending; }
 	void BeginSegment();   // CBDNavReader::Load, before reading
 	// writes BDMV\CLIPINF\<clip>.clpi of the clip being played into the temp folder and
@@ -100,6 +125,8 @@ public:
 	bool PollShowGate();
 	// arrows / ENTER go to the disc (remote control) although no menu is shown: BD-J intros, warnings
 	bool WantsRemoteKeys();
+	// a user seek is waiting for the reader thread: read without the read-ahead limits until it is processed
+	bool IsSeekWake() const { const DWORD t = m_dwSeekWake; return t && ::GetTickCount() - t < 3000; }
 
 	// user input (main thread). Coordinates are relative to the video rectangle.
 	bool IsMenuVisible();                 // libbluray IG plane has visible content
@@ -124,6 +151,7 @@ private:
 	void OnNotify(int plane, int reason);
 	void HandleEvent(const BDNAV_EVENT& ev);
 	void CheckAutoMenu();
+	void CheckHoverHeartbeat();   // m_csNav held: periodic status while the mouse sits on an HDMV menu button
 	void PostNotify();
 	bool WriteMarker(CString& err);
 	int  DetectRegion();
@@ -152,14 +180,21 @@ private:
 	int        m_planeW = 0, m_planeH = 0;
 	RECT       m_planeBox = {};
 	bool       m_planeVisible = false;
+	DWORD      m_dwPlaneHideTick = 0;   // when the menu plane became empty (m_csPlane)
 	bool       m_bPlaneSynced = false;   // m_plane/m_planeConv match the dll plane (partial updates allowed)
 	bool       m_bBDJDisc = false;
 	std::atomic<bool> m_bBDJTitle{ false };
 	int        m_titleFlags = 0;
+	bool       m_bLeftMenuTitle = false;   // the disc left an interactive (menu) title in this segment (m_csNav)
 	int        m_keyInterest = -1;
+	// diagnostics: current User Operation mask reported by the disc. -1 = not seen yet. Tracked (and
+	// logged only on actual change, like m_keyInterest) because the "night manager" sub-menu clicks
+	// that select=1/activate=1 but produce no visible effect are exactly what a disc-side
+	// SELECT_BUTTON_MASK / ACTIVATE_BUTTON_MASK / SELECT_AND_ACTIVATE_MASK bit would explain.
+	int        m_uoMask = -1;
 	unsigned long long m_flushTotal = 0;   // m_total when the last user-jump flush was requested
 	bool       m_bNaturalEnd = false;      // END_OF_TITLE before the next jump: the disc moved on by itself
-	bool       m_bJumpEventPending = false; // a jump event was handled: the next position jump is not "silent"
+
 	// show gate (under m_csPlane)
 	bool       m_bShowGate = false;
 	DWORD      m_dwGateTick = 0;
@@ -181,19 +216,37 @@ private:
 	bool       m_bMenuSeen = false;
 	bool       m_bAutoMenuDone = false;
 	int        m_lastMouseX = -1, m_lastMouseY = -1;
+	// diagnostics: periodic status while the cursor sits still on an HDMV menu button with no click
+	// (investigating "hovered for minutes, nothing happened" reports) -- logging only, no behavior change
+	DWORD      m_dwLastHoverLogTick = 0;
+	int        m_nHoverTraceBudget = 200;
 	int        m_logBudget = 3000;
 	size_t     m_libLogBudget = 4 * 1024 * 1024;
 	DWORD      m_dwLibLogTick = 0;
 	DWORD      m_dwUserActionTick = 0;
 	bool       m_bAlignWarned = false;
 	bool       m_bUserJumpPending = false;
+	// set when an event that implies a disc-initiated jump (PLAYLIST/SEEK/PLAYITEM/TITLE/PLAYLIST_STOP)
+	// was just queued; cleared once that jump is matched with its read-position jump (or once a read
+	// completes with no event at all). Avoids double-counting the same jump as a second, event-less one.
+	// (missing from this header since 11-26; ReadTS() used it for years without a declaration until a
+	// header change finally forced a recompile of this translation unit and surfaced the C2065.)
+	bool       m_bJumpEventPending = false;
 	// graph segments (format changes)
 	bool       m_bSegmentEnd = false;            // under m_csNav
+	std::atomic<bool> m_bRealPaintSeen{ false };
 	std::atomic<bool> m_bRebuildPending{ false };
 	DWORD      m_dwLastFlushTick = 0;
 	bool       m_bGraphSig = false;
 	int        m_graphPG = 0;                       // PG streams of the clip the graph was built for
-	bool       CheckFormatChange(CString& extra);   // m_csNav held; true = rebuild needed
+	bool       CheckFormatChange(CString& extra);   // m_csNav held; true = format change (log it)
+	bool       m_bSoftSwitch = true;                // format changes without a new graph where possible
+	std::atomic<bool> m_bRebuildRequest{ false };   // the splitter could not apply a clip change
+	std::atomic<DWORD> m_dwSeekWake{ 0 };
+	std::atomic<DWORD> m_dwSoftSwitchTick{ 0 };
+	std::atomic<bool>  m_bNavEnded{ false };
+	void       QueueBoundary();                 // m_csNav held: clip boundary / disc seek at the current read position
+	CString    WriteClipInfoFile(const char* clip); // m_csNav held: temp copy of BDMV\CLIPINF\<clip>.clpi
 	int        m_pgNumber = 0;                      // PG stream number selected by the disc (1..N, 0 = none)
 	bool       m_pgEnabled = false;
 	std::atomic<bool> m_bPgDirty{ false };
@@ -225,6 +278,16 @@ private:
 	static void CheckCrashLock();
 	std::vector<Marker> m_pendingMarkers;   // under m_csNav
 	void QueueMarker(uint32_t extraFlags = 0);
+
+	// bd_close() can hang if the disc's own Java program does not exit (observed: the player froze
+	// for good). It now runs on a worker thread with a timeout so Close() never blocks the UI for more
+	// than kCloseTimeoutMs. If it is still running when a new disc opens, Open() waits for it again
+	// (bounded) before starting a new BD-J session, to avoid two bd_close()/bd_open() calls overlapping.
+	static const DWORD kCloseTimeoutMs = 5000;
+	static const DWORD kPendingCloseWaitMs = 15000;
+	HANDLE m_hPendingClose = nullptr;   // set only when a close timed out and kept running detached
+	void CloseNavWithTimeout(BDNAV* nav);
+	void WaitForPendingClose(LPCWSTR why);
 
 	CCritSec   m_csReader;
 	CBDNavReader* m_pReader = nullptr;
@@ -259,4 +322,21 @@ private:
 	DWORD      m_dwPlaneTick = 0;
 	uint32_t   m_lastRenderedVersion = 0;
 	int        m_traceBudget = 300;
+	DWORD      m_dwLastReadTick = 0;      // under m_csNav: wall clock of the previous ReadTS call (disc I/O latency)
+	int        m_nSlowReadBudget = 200;
+
+	// diagnostics (投夜班经理 submenu-unresponsive investigation): every IG plane update while the
+	// menu is already visible (SET_BUTTON_PAGE-style page switches don't re-trigger the "appears"
+	// log), and every click rejected before it even reaches bdnav_mouse_select (out-of-plane-bounds
+	// or a mouse-move dedupe) -- both currently invisible in the log. Logging only, no behavior change.
+	int        m_nPlaneUpdateTraceBudget = 300;
+	int        m_nClickTraceBudget = 300;
+	int        m_lastHoverHit = -2;   // -2 = not sampled yet; tracks bdnav_mouse_select() result to log only transitions
+	int        m_nHoverTransitionTraceBudget = 300;
+	// diagnostics: a short window of "show me every event, even the normally-silenced ones (IDLE /
+	// UO_MASK_CHANGED), right after an activated click" -- separate from m_logBudget so it is not
+	// starved by whatever else is going on, and does not itself flood the log outside that window.
+	// Mouse() arms it on a successful activate; HandleEvent() (reader thread) consumes it; a plain
+	// int is good enough here (worst case we log one extra/one fewer event at the boundary).
+	std::atomic<int> m_nPostClickEventBudget{ 0 };
 };

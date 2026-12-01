@@ -810,6 +810,7 @@ inline HRESULT CMpegSplitterFilter::HandleMPEGPacket(const DWORD TrackNumber, co
 
 				p.reset(DNew CPacket());
 				p->TrackNumber = TrackNumber;
+				p->nBDNavEpoch = m_nBDNavEpochSeq;
 				p->bSyncPoint  = bPacketStart;
 				p->rtStart     = h.fpts ? (h.pts - rtStartOffset) : INVALID_TIME;
 				p->rtStop      = (p->rtStart == INVALID_TIME) ? INVALID_TIME : p->rtStart + 1;
@@ -830,6 +831,7 @@ inline HRESULT CMpegSplitterFilter::HandleMPEGPacket(const DWORD TrackNumber, co
 
 			std::unique_ptr<CPacket> p(DNew CPacket());
 			p->TrackNumber = TrackNumber;
+			p->nBDNavEpoch = m_nBDNavEpochSeq;
 			p->rtStart     = rtStart;
 			p->rtStop      = (p->rtStart == INVALID_TIME) ? INVALID_TIME : p->rtStart + 1;
 			p->bSyncPoint  = p->rtStart != INVALID_TIME;
@@ -1186,6 +1188,7 @@ HRESULT CMpegSplitterFilter::CreateOutputs(IAsyncReader* pAsyncReader)
 			partName = GetBDNavSourceFileName(pAsyncReader, &m_pBDNavSource); // BDMenu: Blu-ray navigation source
 			if (m_pBDNavSource) {
 				m_nBDNavFlushGen = m_pBDNavSource->GetFlushGeneration(nullptr);
+				m_bBDNavTiming = true;
 			}
 			bBDNav = !partName.IsEmpty();
 		}
@@ -1195,7 +1198,9 @@ HRESULT CMpegSplitterFilter::CreateOutputs(IAsyncReader* pAsyncReader)
 		}
 	}
 
-	m_pFile.reset(DNew CMpegSplitterFile(pAsyncReader, hr, m_ClipInfo, m_bIsBD, m_ForcedSub, m_AC3CoreOnly, m_SubEmptyPin, m_bSupportMVCExtension));
+	// BDMenu: navigation mode always has a subtitle pin (a "no subtitles" stream if the clip has none):
+	// later clips with PG subtitles switch to them in the running graph
+	m_pFile.reset(DNew CMpegSplitterFile(pAsyncReader, hr, m_ClipInfo, m_bIsBD, m_ForcedSub, m_AC3CoreOnly, m_SubEmptyPin || m_pBDNavSource != nullptr, m_bSupportMVCExtension));
 	if (!m_pFile) {
 		return E_OUTOFMEMORY;
 	}
@@ -1668,6 +1673,14 @@ bool CMpegSplitterFilter::DemuxLoop()
 
 	REFERENCE_TIME rtStartOffset = m_rtStartOffset ? m_rtStartOffset : m_pFile->m_rtMin;
 	m_rtGlobalPCRTimeStamp = INVALID_TIME;
+	if (m_pBDNavSource) {
+		if (m_nBDNavLoops++ > 0) {
+			m_bBDNavRestart = true;   // stopped / seeked: the stream time restarts
+		}
+		CString m;
+		m.Format(L"splitter: demux loop starts at byte %I64d, time base %.3f s", m_pFile->GetPos(), rtStartOffset / 1e7);
+		OnBDNavLog(m);
+	}
 
 	HRESULT hr = S_OK;
 	while (SUCCEEDED(hr) && !CheckRequest(nullptr)) {
@@ -1695,6 +1708,7 @@ bool CMpegSplitterFilter::DemuxLoop()
 				if (rt == INVALID_TIME && GetTickCount() - m_dwBDNavMarkTick > 3000) {
 					CRefTime now; // no timed packet came through: estimate
 					rt = SUCCEEDED(StreamTime(now)) ? now.m_time + 5000000 : 0;
+					OnBDNavLog(L"splitter: time marker not reached by a timed packet within 3 s -> estimated");
 				}
 				if (rt != INVALID_TIME) {
 					m_pBDNavSource->SetMarkerTime(m_nBDNavMarkArm, rt);
@@ -1702,11 +1716,55 @@ bool CMpegSplitterFilter::DemuxLoop()
 					m_nBDNavMarkArm = 0;
 				}
 			}
+
+			if (!m_nBDNavClipArm) {
+				WCHAR clip[MAX_PATH] = {};
+				LONG id = 0;
+				LONGLONG cpos = 0;
+				if (m_pBDNavSource->GetNextClipChange(m_nBDNavClipDone, &id, &cpos, clip, MAX_PATH) == S_OK) {
+					m_nBDNavClipArm  = id;
+					m_llBDNavClipPos = cpos;
+					m_strBDNavClip   = clip;
+					m_bBDNavClipCrossed = false;
+				}
+			}
+			if (m_nBDNavClipArm && m_pFile->GetPos() >= m_llBDNavClipPos) {
+				if (!m_bBDNavClipCrossed) {
+					m_bBDNavClipCrossed = true;
+					const LONG e = InterlockedIncrement(&m_nBDNavEpochSeq);   // packets from here on belong to the next clip
+					if (m_nBDNavTraceBudget > 0) {
+						m_nBDNavTraceBudget--;
+						CString m;
+						m.Format(L"splitter: clip %ld from byte %I64d (boundary at %I64d%s)", e, m_pFile->GetPos(), m_llBDNavClipPos,
+							m_strBDNavClip.IsEmpty() ? L"" : L", other streams");
+						OnBDNavLog(m);
+					}
+				}
+				if (m_strBDNavClip.IsEmpty()) {
+					// clip boundary / disc seek without other streams: time stamps only
+					m_nBDNavClipDone = m_nBDNavClipArm;
+					m_nBDNavClipArm  = 0;
+				} else {
+					std::unique_lock<std::recursive_mutex> lock(m_mtxBDNavStreams, std::try_to_lock);
+					if (lock.owns_lock()) {
+						const HRESULT hrClip = BDNavClipChange(m_strBDNavClip);
+						m_pBDNavSource->ClipChangeDone(m_nBDNavClipArm, hrClip);
+						m_nBDNavClipDone = m_nBDNavClipArm;
+						m_nBDNavClipArm  = 0;
+					}
+				}
+			}
 		}
 
 		if (FAILED(m_pFile->GetLastReadError())) {
 			break;
 		}
+	}
+
+	if (m_pBDNavSource && !CheckRequest(nullptr)) {
+		CString m;
+		m.Format(L"splitter: demux loop ended at byte %I64d (hr 0x%08x, read 0x%08x)", m_pFile->GetPos(), hr, m_pFile->GetLastReadError());
+		OnBDNavLog(m);
 	}
 
 	for (auto& pPacket : pPackets) {
@@ -1718,6 +1776,204 @@ bool CMpegSplitterFilter::DemuxLoop()
 	pPackets.clear();
 
 	return true;
+}
+
+static bool IsBDAudioType(const PES_STREAM_TYPE t)
+{
+	switch (t) {
+		case AUDIO_STREAM_MPEG1: case AUDIO_STREAM_MPEG2: case AUDIO_STREAM_LPCM: case AUDIO_STREAM_AC3:
+		case AUDIO_STREAM_DTS: case AUDIO_STREAM_AC3_TRUE_HD: case AUDIO_STREAM_AC3_PLUS: case AUDIO_STREAM_DTS_HD:
+		case AUDIO_STREAM_DTS_HD_MASTER_AUDIO: case AUDIO_STREAM_EAC3:
+			return true;
+		default:
+			return false;
+	}
+}
+
+HRESULT CMpegSplitterFilter::BDNavClipChange(const CString& clipInfo)
+{
+	// BDMenu, demux thread, m_mtxBDNavStreams held. The file position is the first byte of the new clip:
+	// the video codec is the same (the navigation rebuilds the graph otherwise); audio / subtitle streams
+	// are taken from the clip info, audio streams with another coding type are detected in the new data
+	// and the playing audio pin switches its decoder with an in-band media type.
+	using st = CMpegSplitterFile::stream_type;
+	const DWORD t0 = GetTickCount();
+
+	CHdmvClipInfo ci;
+	if (FAILED(ci.ReadInfo(clipInfo)) || !ci.IsHdmv()) {
+		OnBDNavLog(L"splitter: clip change: cannot read the clip info " + clipInfo);
+		return E_FAIL;
+	}
+
+	auto& audio = m_pFile->m_streams[st::audio];
+	auto& subs  = m_pFile->m_streams[st::subpic];
+
+	DWORD activeAudio = 0, activeSub = 0;
+	for (const auto& s : audio) {
+		if (GetOutputPin(s)) {
+			activeAudio = s;
+			break;
+		}
+	}
+	for (const auto& s : subs) {
+		if (GetOutputPin(s)) {
+			activeSub = s;
+			break;
+		}
+	}
+
+	std::map<WORD, PES_STREAM_TYPE> oldType;
+	for (const auto& cs : m_ClipInfo.GetStreams()) {
+		oldType[(WORD)cs.m_PID] = cs.m_Type;
+	}
+	m_ClipInfo = ci;   // m_pFile refers to the same object
+
+	// audio: unchanged PID + coding type -> keep the stream (and its media types), the others are detected
+	std::vector<WORD> detect;
+	CMpegSplitterFile::CStreamList newAudio;
+	for (const auto& cs : m_ClipInfo.GetStreams()) {
+		if (!IsBDAudioType(cs.m_Type)) {
+			continue;
+		}
+		const WORD pid = (WORD)cs.m_PID;
+		const auto* s = audio.GetStream(pid);
+		const auto it = oldType.find(pid);
+		if (s && it != oldType.end() && it->second == cs.m_Type) {
+			newAudio.push_back(*s);
+		} else {
+			detect.push_back(pid);
+		}
+	}
+	audio = newAudio;
+
+	CStringA palette;
+	if (!detect.empty()) {
+		for (const auto pid : detect) {
+			auto& sd = m_pFile->m_streamData[pid];
+			sd.codec  = CMpegSplitterFile::stream_codec::NONE;
+			sd.usePTS = TRUE;   // Blu-ray streams always have time stamps (as found when opening)
+		}
+		// scan the new data as the navigation produces it (it reads ahead without limits meanwhile).
+		// Only data that is there is read (64 KB read cache + margin): a still menu produces no more data
+		// and a blocking read would hold the stream lock (UI thread) -> at most 1 s / 6 MB
+		const __int64 pos = m_pFile->GetPos();
+		const __int64 limit = pos + 6 * 1024 * 1024;
+		constexpr __int64 kMargin = 160 * 1024;
+		m_pBDNavSource->SetDetecting(TRUE);
+		__int64 scan = pos;
+		bool bReset = true, bFound = false;
+		const DWORD tScan = GetTickCount();
+		while (!bFound && scan < limit && GetTickCount() - tScan < 1000 && !CheckRequest(nullptr)) {
+			const __int64 avail = m_pBDNavSource->GetAvailableBytes();
+			const __int64 stop = std::min(limit, avail - kMargin);
+			if (stop - scan < 32 * 1024) {
+				Sleep(2);
+				continue;
+			}
+			bFound = m_pFile->BDNavDetectStreams(detect, scan, stop, bReset);
+			bReset = false;
+			scan = std::max(stop, m_pFile->GetPos());
+		}
+		m_pBDNavSource->SetDetecting(FALSE);
+		m_pFile->Seek(pos);
+		for (auto& s : audio) {
+			if (s.mts.empty()) {
+				HandleStream(s, CString(), 0, 0, palette);
+			}
+		}
+	}
+
+	// PG subtitles: from the clip info (no data needed), the empty "no subtitles" stream stays
+	CMpegSplitterFile::CStreamList newSubs;
+	for (const auto& s : subs) {
+		if (s.pid == NO_SUBTITLE_PID) {
+			newSubs.push_back(s);
+		}
+	}
+	subs = newSubs;
+	int nPG = 0;
+	for (const auto& cs : m_ClipInfo.GetStreams()) {
+		if (cs.m_Type == PRESENTATION_GRAPHICS_STREAM) {
+			m_pFile->AddHdmvPGStream((WORD)cs.m_PID, cs.m_LanguageCode);
+			nPG++;
+		}
+	}
+	for (auto& s : subs) {
+		if (s.mts.empty()) {
+			HandleStream(s, CString(), 0, 0, palette);
+		}
+	}
+	if (activeSub && !subs.GetStream(activeSub)) {
+		const CMpegSplitterFile::stream* to = subs.GetStream(NO_SUBTITLE_PID);
+		if (!to && !subs.empty()) {
+			to = &subs.front();
+		}
+		if (to) {
+			RenameOutputPin(activeSub, *to, to->mts, FALSE);
+		}
+	}
+
+	// the playing audio pin
+	CString audioLog = L"audio unchanged";
+	if (activeAudio) {
+		const CMpegSplitterFile::stream* to = audio.GetStream(activeAudio);
+		if (!to && !audio.empty()) {
+			to = &audio.front();   // the PID is not in the new clip: first stream (the disc selection follows)
+		}
+		CBaseSplitterOutputPin* pPin = GetOutputPin(activeAudio);
+		if (!to || !pPin) {
+			OnBDNavLog(L"splitter: clip change: no audio stream found in the new clip");
+			return E_FAIL;
+		}
+		const CMediaType cur = pPin->CurrentMediaType();
+		if (to->pid != activeAudio || to->mt.subtype != cur.subtype) {
+			const CMediaType* pmt = nullptr;
+			if (CComQIPtr<IPin> pPinTo = pPin->GetConnected()) {
+				for (const auto& mt : to->mts) {
+					if (S_OK == pPinTo->QueryAccept(&mt)) {
+						pmt = &mt;
+						break;
+					}
+				}
+			}
+			const CString name = FormatStreamName(*to, st::audio);
+			if (!pmt) {
+				OnBDNavLog(L"splitter: clip change: the audio decoder does not accept " + name);
+				return E_FAIL;
+			}
+			// the last packet of the old clip goes out with the old type
+			auto it = pPackets.find(activeAudio);
+			if (it != pPackets.end() && it->second) {
+				if (it->second->bSyncPoint) {
+					DeliverPacket(std::move(it->second));
+				}
+				it->second.reset();
+			}
+			if (to->pid != activeAudio) {
+				RenameOutputPin(activeAudio, *to, to->mts, FALSE);
+			} else {
+				SetNewMediaType(activeAudio, *pmt);
+			}
+			audioLog = L"audio decoder switched to " + name;
+		}
+	}
+
+	CString m;
+	m.Format(L"splitter: clip change applied in the running graph (%u ms): %s; %u audio / %d PG streams",
+		GetTickCount() - t0, audioLog.GetString(), (unsigned)audio.size(), nPG);
+	if (!detect.empty()) {
+		CString miss;
+		for (const auto pid : detect) {
+			if (!audio.Find(pid)) {
+				miss.AppendFormat(L" %04x", pid);
+			}
+		}
+		if (!miss.IsEmpty()) {
+			m += L"; not found in the data:" + miss;
+		}
+	}
+	OnBDNavLog(m);
+	return S_OK;
 }
 
 void CMpegSplitterFilter::BDNavResync()
@@ -1743,6 +1999,7 @@ void CMpegSplitterFilter::BDNavResync()
 	}
 	m_rtResyncTo = target;
 	m_rtBDNavLastOut = INVALID_TIME;
+	m_rtBDNavLastVideo = INVALID_TIME;
 	m_bDiscontinuitySent.clear();
 	m_BDNavMarkTagged.clear();
 
@@ -1782,6 +2039,7 @@ bool CMpegSplitterFilter::BuildChapters(LPCWSTR pszFileName, CHdmvClipInfo::CPla
 STDMETHODIMP CMpegSplitterFilter::Count(DWORD* pcStreams)
 {
 	CheckPointer(pcStreams, E_POINTER);
+	std::lock_guard<std::recursive_mutex> lockStreams(m_mtxBDNavStreams);
 
 	*pcStreams = 0;
 
@@ -1801,6 +2059,8 @@ STDMETHODIMP CMpegSplitterFilter::Enable(long lIndex, DWORD dwFlags)
 	if (!(dwFlags & AMSTREAMSELECTENABLE_ENABLE)) {
 		return E_NOTIMPL;
 	}
+	// the demux thread only try-locks (clip change), so holding this while stopping the graph is safe
+	std::lock_guard<std::recursive_mutex> lockStreams(m_mtxBDNavStreams);
 
 	if (m_pFile->m_programs.GetValidCount() > 1) {
 		auto& programs = m_pFile->m_programs;
@@ -1931,6 +2191,7 @@ STDMETHODIMP CMpegSplitterFilter::Enable(long lIndex, DWORD dwFlags)
 
 STDMETHODIMP CMpegSplitterFilter::Info(long lIndex, AM_MEDIA_TYPE** ppmt, DWORD* pdwFlags, LCID* plcid, DWORD* pdwGroup, WCHAR** ppszName, IUnknown** ppObject, IUnknown** ppUnk)
 {
+	std::lock_guard<std::recursive_mutex> lockStreams(m_mtxBDNavStreams);
 	if (m_pFile->m_programs.GetValidCount() > 1) {
 		auto& programs = m_pFile->m_programs;
 		if (lIndex < (long)programs.GetValidCount()) {

@@ -348,7 +348,7 @@ HRESULT CBaseSplitterOutputPin::DeliverPacket(std::unique_ptr<CPacket> p)
 		return S_OK;
 	}
 
-	if (p->rtStart != INVALID_TIME && m_pSplitter->m_rtResyncTo != INVALID_TIME) {
+	if (p->rtStart != INVALID_TIME && m_pSplitter->m_rtResyncTo != INVALID_TIME && !m_pSplitter->m_bBDNavTiming) {
 		// BDMenu: first packet after a navigation jump -> continue at the current stream time
 		const LONGLONG target = InterlockedExchange64(&m_pSplitter->m_rtResyncTo, INVALID_TIME);
 		if (target != INVALID_TIME) {
@@ -359,10 +359,12 @@ HRESULT CBaseSplitterOutputPin::DeliverPacket(std::unique_ptr<CPacket> p)
 		}
 	}
 
-	if (p->rtStart != INVALID_TIME && (m_pSplitter->GetFlag() & PACKET_PTS_DISCONTINUITY)) {
+	if (p->rtStart != INVALID_TIME && (m_pSplitter->GetFlag() & PACKET_PTS_DISCONTINUITY) && !m_pSplitter->m_bBDNavTiming) {
+		bool bStreamStart = false;
 		if (m_rtPrev == INVALID_TIME && m_pSplitter->m_rtOffset == INVALID_TIME) {
 			m_rtPrev = 0;
 			m_pSplitter->m_rtOffset = 0;
+			bStreamStart = true;   // first packet: time stamps are moved to 0 (normal, not logged)
 		}
 
 		// Filter invalid PTS value (if too different from previous packet)
@@ -370,8 +372,16 @@ HRESULT CBaseSplitterOutputPin::DeliverPacket(std::unique_ptr<CPacket> p)
 			if (m_rtPrev != INVALID_TIME) {
 				const REFERENCE_TIME rt = p->rtStart + m_pSplitter->m_rtOffset;
 				if (llabs(rt - m_rtPrev) > MAX_PTS_SHIFT) {
+					const REFERENCE_TIME oldOffset = m_pSplitter->m_rtOffset;
 					m_pSplitter->m_rtOffset += m_rtPrev - rt;
 					DLog(L"CBaseSplitterOutputPin::DeliverPacket() : [%u] packet discontinuity detected, adjusting offset to %I64d", p->TrackNumber, m_pSplitter->m_rtOffset);
+					CString m;
+					m.Format(L"splitter: track %u (%s) time stamp jump %.3f s -> %.3f s, offset %.3f -> %.3f s",
+						p->TrackNumber, m_mt.majortype == MEDIATYPE_Video ? L"video" : m_mt.majortype == MEDIATYPE_Audio ? L"audio" : L"other",
+						m_rtPrev / 1e7, rt / 1e7, oldOffset / 1e7, m_pSplitter->m_rtOffset / 1e7);
+					if (!bStreamStart) {
+						m_pSplitter->OnBDNavLog(m);
+					}
 				}
 			}
 		}
@@ -382,17 +392,25 @@ HRESULT CBaseSplitterOutputPin::DeliverPacket(std::unique_ptr<CPacket> p)
 		m_rtPrev = p->rtStart;
 	}
 
-	if (p->rtStop != INVALID_TIME) {
+	if (p->rtStop != INVALID_TIME && !m_pSplitter->m_bBDNavTiming) {
 		LONGLONG cur = m_pSplitter->m_rtBDNavLastOut;
 		while ((cur == INVALID_TIME || p->rtStop > cur)
 				&& InterlockedCompareExchange64(&m_pSplitter->m_rtBDNavLastOut, p->rtStop, cur) != cur) {
 			cur = m_pSplitter->m_rtBDNavLastOut;
 		}
-		m_pSplitter->OnBDNavDelivered(m_pSplitter->m_rtBDNavLastOut);
+		const bool bVideo = m_mt.majortype == MEDIATYPE_Video && m_mt.subtype != MEDIASUBTYPE_DVD_SUBPICTURE;
+		if (bVideo) {
+			m_pSplitter->m_rtBDNavLastVideo = p->rtStop;
+		}
+		m_pSplitter->OnBDNavDelivered(m_pSplitter->m_rtBDNavLastVideo, m_pSplitter->m_rtBDNavLastOut);
 	}
 
-	if (p->bBDNavMark && p->rtStart != INVALID_TIME) {
-		InterlockedCompareExchange64(&m_pSplitter->m_rtBDNavMarkTime, p->rtStart, INVALID_TIME);
+	if ((p->bBDNavMark || m_nBDNavMarkPending) && p->rtStart != INVALID_TIME) {
+		const LONG id = p->bBDNavMark ? p->nBDNavMarkArm : m_nBDNavMarkPending;
+		m_nBDNavMarkPending = 0;
+		if (id && id == m_pSplitter->m_nBDNavMarkArm) {
+			InterlockedCompareExchange64(&m_pSplitter->m_rtBDNavMarkTime, p->rtStart, INVALID_TIME);
+		}
 	}
 
 	m_brs.nBytesSinceLastDeliverTime += nBytes;

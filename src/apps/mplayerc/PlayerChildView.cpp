@@ -24,6 +24,9 @@
 #include "WicUtils.h"
 #include "DSUtil/FileHandle.h"
 #include "PlayerChildView.h"
+#include "BDNav/BDNavLib.h"
+#include "BDNav/BDNavigator.h"
+#include <cmath>
 
 // CChildView
 
@@ -233,9 +236,144 @@ END_MESSAGE_MAP()
 
 // CChildView message handlers
 
+// BDMenu: anti-aliased spinner frame, rendered via the existing SVG rasterizer (nanosvg does the
+// anti-aliasing) with the panel's background colour baked in -> a plain opaque bitmap, blitted with
+// BitBlt like any other icon (no alpha blending needed). Cached per 10 deg (36 frames, built on demand).
+static HBITMAP BuildBDJSpinnerFrame(int angleDeg, int size, COLORREF bk)
+{
+	const double cx = size / 2.0, cy = size / 2.0;
+	const double R = size * 0.36;
+	auto pt = [&](double a, double& x, double& y) {
+		const double rad = a * 3.14159265358979 / 180.0;
+		x = cx + R * cos(rad);
+		y = cy + R * sin(rad);
+	};
+	auto arcPath = [&](double a0, double a1) {
+		double x0, y0, x1, y1;
+		pt(a0, x0, y0);
+		pt(a1, x1, y1);
+		CStringA p;
+		p.Format("M%.2f,%.2f A%.2f,%.2f 0 0,1 %.2f,%.2f", x0, y0, R, R, x1, y1);
+		return p;
+	};
+	const double ringW = size * 0.028;
+	const double innerR = R * 0.28;
+	const double arcW = size * 0.05;
+
+	CStringA svg;
+	svg.Format(
+		"<svg width=\"%d\" height=\"%d\" xmlns=\"http://www.w3.org/2000/svg\">"
+		"<rect x=\"0\" y=\"0\" width=\"%d\" height=\"%d\" fill=\"rgb(%d,%d,%d)\"/>"
+		"<circle cx=\"%.2f\" cy=\"%.2f\" r=\"%.2f\" fill=\"none\" stroke=\"rgb(90,100,120)\" stroke-width=\"%.2f\"/>"
+		"<circle cx=\"%.2f\" cy=\"%.2f\" r=\"%.2f\" fill=\"none\" stroke=\"rgb(90,100,120)\" stroke-width=\"%.2f\"/>"
+		"<path d=\"%s\" fill=\"none\" stroke=\"rgb(140,170,230)\" stroke-width=\"%.2f\" stroke-linecap=\"round\"/>"
+		"<path d=\"%s\" fill=\"none\" stroke=\"rgb(140,170,230)\" stroke-width=\"%.2f\" stroke-linecap=\"round\"/>"
+		"</svg>",
+		size, size, size, size, (int)GetRValue(bk), (int)GetGValue(bk), (int)GetBValue(bk),
+		cx, cy, R, ringW,
+		cx, cy, innerR, ringW * 0.8,
+		arcPath(angleDeg, angleDeg + 70).GetString(), arcW,
+		arcPath(angleDeg + 180, angleDeg + 250).GetString(), arcW);
+
+	CSvgImage img;
+	if (!img.Load(svg.GetBuffer(0))) {
+		return nullptr;
+	}
+	int w = size, h = size;
+	return img.Rasterize(w, h);
+}
+
+CRect CChildView::GetBDJLoadingRect() const
+{
+	// generous fixed-size box around the window centre, only used to limit the per-frame repaint
+	// to a small area instead of the whole window; the exact layout is computed in DrawBDJLoading
+	CRect r;
+	GetClientRect(&r);
+	const CSize box(420, 240);
+	const CPoint c = r.CenterPoint();
+	return CRect(c.x - box.cx / 2, c.y - box.cy / 2, c.x + box.cx / 2, c.y + box.cy / 2);
+}
+
+void CChildView::DrawBDJLoading(CDC& dc)
+{
+	constexpr int kDiskSize = 100;   // spinner bitmap: fixed size regardless of window size (simple, cheap)
+	constexpr int kGapAboveText = 16;
+	constexpr int kGapBetweenLines = 6;
+	const COLORREF kBkColor = RGB(11, 12, 18);
+
+	CRect rc;
+	GetClientRect(&rc);
+	const CPoint center = rc.CenterPoint();
+
+	CFont fontTitle, fontSub;
+	fontTitle.CreatePointFont(130, L"Microsoft YaHei UI", &dc);
+	fontSub.CreatePointFont(100, L"Microsoft YaHei UI", &dc);
+
+	CFont* pOldFont = dc.SelectObject(&fontTitle);
+	const CString strTitle = L"\u6B63\u5728\u52A0\u8F7D\u5149\u76D8\u83DC\u5355\u2026";
+	const CSize szTitle = dc.GetTextExtent(strTitle);
+	dc.SelectObject(&fontSub);
+	const CString strDisc = m_pMainFrame->m_strBDJLoadingDisc;
+	const CSize szDisc = strDisc.IsEmpty() ? CSize(0, 0) : dc.GetTextExtent(strDisc);
+	dc.SelectObject(pOldFont);
+
+	// the whole block (spinner + text) is centred as one group, so it is never off-centre
+	// regardless of the window size (small window / maximized / fullscreen all use this same math)
+	const int totalH = kDiskSize + kGapAboveText + szTitle.cy + (szDisc.cy > 0 ? kGapBetweenLines + szDisc.cy : 0);
+	const int top = center.y - totalH / 2;
+
+	static HBITMAP s_frames[36] = {};
+	const int idx = (((m_pMainFrame->m_nBDJLoadingAngle % 360) + 360) % 360) / 10;
+	if (!s_frames[idx]) {
+		s_frames[idx] = BuildBDJSpinnerFrame(idx * 10, kDiskSize, kBkColor);
+	}
+	const int diskX = center.x - kDiskSize / 2;
+	const int diskY = top;
+	if (s_frames[idx]) {
+		CDC memDC;
+		memDC.CreateCompatibleDC(&dc);
+		HBITMAP hOldBmp = (HBITMAP)::SelectObject(memDC.m_hDC, s_frames[idx]);
+		dc.BitBlt(diskX, diskY, kDiskSize, kDiskSize, &memDC, 0, 0, SRCCOPY);
+		::SelectObject(memDC.m_hDC, hOldBmp);
+	} else {
+		dc.FillSolidRect(diskX, diskY, kDiskSize, kDiskSize, kBkColor);
+	}
+
+	dc.SetBkMode(TRANSPARENT);
+	dc.SelectObject(&fontTitle);
+	dc.SetTextColor(RGB(225, 228, 236));
+	CRect rl1(rc.left, top + kDiskSize + kGapAboveText, rc.right, top + kDiskSize + kGapAboveText + szTitle.cy);
+	dc.DrawTextW(strTitle, rl1, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+	if (szDisc.cy > 0) {
+		dc.SelectObject(&fontSub);
+		dc.SetTextColor(RGB(130, 136, 150));
+		const int y2 = rl1.bottom + kGapBetweenLines;
+		CRect rl2(rc.left + 40, y2, rc.right - 40, y2 + szDisc.cy);
+		dc.DrawTextW(strDisc, rl2, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+	}
+	dc.SelectObject(pOldFont);
+}
+
 void CChildView::OnPaint()
 {
 	CPaintDC dc(this);
+
+	if (m_pMainFrame->m_bBDJLoadingShow) {
+		m_pMainFrame->m_bBDJFirstPaintLogged = false;   // armed again for the next time the cover shows
+		CBDNavigator::Get().SetRealPaintSeen(false);    // still on the cover: no real frame painted this cycle
+		DrawBDJLoading(dc);
+		return;   // nothing else to paint behind the cover screen
+	}
+
+	// diagnostics: one-shot marker, logged to the same (locked, sequential) bdnav.log as the
+	// navigation events, so its position relative to "menu plane: appears" lines shows whether the
+	// disc's menu was already composited before or after the player started painting real video
+	if (m_pMainFrame->m_bBDNavActive && !m_pMainFrame->m_bBDJFirstPaintLogged) {
+		m_pMainFrame->m_bBDJFirstPaintLogged = true;
+		BDNavLog(L"player: first real-video paint (cover screen gone)");
+		CBDNavigator::Get().SetRealPaintSeen(true);
+	}
 
 	if (!m_pMainFrame->m_bDesktopCompositionEnabled) {
 		m_pMainFrame->RepaintVideo();
@@ -248,6 +386,12 @@ BOOL CChildView::OnEraseBkgnd(CDC* pDC)
 
 	CRect r;
 	GetClientRect(r);
+
+	if (m_pMainFrame->m_bBDJLoadingShow) {
+		// plain cover (no logo blit): cheapest possible background for the loading animation
+		pDC->FillSolidRect(r, RGB(11, 12, 18));
+		return TRUE;
+	}
 
 	COLORREF bkcolor = 0;
 	HRESULT hr = S_FALSE;

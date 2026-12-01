@@ -4,6 +4,7 @@
  */
 
 #include "stdafx.h"
+#include <memory>
 #include "BDNavigator.h"
 #include "SubPic/ISubPic.h"
 #include "BDNavReader.h"
@@ -101,6 +102,56 @@ static CString SanitizeFileName(CString s)
 	return s;
 }
 
+// bd_close() (inside bdnav_close) can hang if the disc's own BD-J program does not exit on request
+// (seen: destroyXlet() writing its config file). Running it on a worker thread with a timeout keeps
+// Close() from blocking the UI thread indefinitely; the close keeps running detached if it is still
+// stuck when the timeout elapses. Never TerminateThread it: it may be holding a libbluray/JNI lock,
+// and killing it mid-call would corrupt that state instead of just leaking a thread.
+namespace {
+struct CloseJob {
+	BDNAV* nav;
+};
+
+DWORD WINAPI CloseThreadProc(LPVOID p)
+{
+	std::unique_ptr<CloseJob> job(static_cast<CloseJob*>(p));
+	CBDNavLib::Get().bdnav_close(job->nav);
+	return 0;
+}
+}   // namespace
+
+void CBDNavigator::WaitForPendingClose(LPCWSTR why)
+{
+	if (!m_hPendingClose) {
+		return;
+	}
+	if (::WaitForSingleObject(m_hPendingClose, kPendingCloseWaitMs) == WAIT_OBJECT_0) {
+		BDNavLog(L"previous bd_close() finished");
+	} else {
+		BDNavLog(CString(L"previous bd_close() is still stuck, proceeding without waiting for ") + why);
+	}
+	::CloseHandle(m_hPendingClose);   // only releases our handle to the thread, does not stop it
+	m_hPendingClose = nullptr;
+}
+
+void CBDNavigator::CloseNavWithTimeout(BDNAV* nav)
+{
+	WaitForPendingClose(L"the previous disc's cleanup");   // don't run two bd_close() calls at once
+	CloseJob* job = new CloseJob{ nav };
+	HANDLE hThread = ::CreateThread(nullptr, 0, CloseThreadProc, job, 0, nullptr);
+	if (!hThread) {
+		BDNavLog(L"bd_close(): CreateThread failed, closing on this thread");
+		CloseThreadProc(job);
+		return;
+	}
+	if (::WaitForSingleObject(hThread, kCloseTimeoutMs) == WAIT_OBJECT_0) {
+		::CloseHandle(hThread);
+		return;
+	}
+	BDNavLog(L"bd_close() did not return within 5 s (disc cleanup stuck?) -> continuing without waiting");
+	m_hPendingClose = hThread;   // Open() / the next Close() will wait for it again, bounded
+}
+
 static const WCHAR* EventName(uint32_t e)
 {
 	switch (e) {
@@ -152,6 +203,8 @@ bool CBDNavigator::Open(const CString& path, HWND hNotify, CString& err)
 	}
 
 	m_bVerbose = BDNavIsVerbose();
+	m_bSoftSwitch = !::PathFileExistsW(BDNavGetDataDir() + L"\\bdnav_nosoftswitch.txt");   // diagnostics: always rebuild
+	m_bRebuildRequest = false;
 	lib.bdnav_set_debug(m_bVerbose ? 2 : 0);
 
 	const CString root = BDNavGetDiscRoot(path);
@@ -176,6 +229,9 @@ bool CBDNavigator::Open(const CString& path, HWND hNotify, CString& err)
 	}
 	cfg.menu_lang = "chi";
 	cfg.pg_lang = "chi";
+	// a disc we just left may still be shutting down its BD-J program on the worker thread (CloseNavWithTimeout);
+	// wait for it before starting another JVM/libbluray session to avoid the two overlapping
+	WaitForPendingClose(L"starting a new session");
 	BDNAV* nav = lib.bdnav_open_ex(BDNavWToUTF8(root), &cfg, buf, sizeof(buf));
 	if (!nav) {
 		err = L"libbluray cannot open the disc: " + BDNavUTF8ToW(buf);
@@ -234,14 +290,17 @@ bool CBDNavigator::Open(const CString& path, HWND hNotify, CString& err)
 		m_bMenuSeen = false;
 		m_bAutoMenuDone = false;
 		m_lastMouseX = m_lastMouseY = -1;
+		m_lastHoverHit = -2;   // a stale hit value from the previous disc must not look like a transition
 		m_logBudget = 3000;
 		m_libLogBudget = 4 * 1024 * 1024;
 		m_dwLibLogTick = ::GetTickCount();
 		m_dwUserActionTick = 0;
 		m_bAlignWarned = false;
 		m_bUserJumpPending = false;
+		m_bJumpEventPending = false;
 		m_pendingMarkers.clear();
 		m_bFallbackPosted = false;
+
 		m_audioNumber = 0;
 		m_bSegmentEnd = false;
 		m_bGraphSig = false;
@@ -252,12 +311,14 @@ bool CBDNavigator::Open(const CString& path, HWND hNotify, CString& err)
 		m_bBDJTitle = false;
 		m_titleFlags = 0;
 		m_keyInterest = -1;
+		m_uoMask = -1;
 	}
 	m_bPgDirty = false;
 	m_bRebuildPending = false;
+	m_bRealPaintSeen = false;   // the new disc's loading-cover cycle has not painted a real frame yet
 	m_audioPid = -1;
 	{
-		CAutoLock lock(&m_csAnchor);
+
 		m_anchors.clear();
 		m_bSeekPending = false;
 		m_chapters.clear();
@@ -287,6 +348,17 @@ bool CBDNavigator::Open(const CString& path, HWND hNotify, CString& err)
 	}
 
 	CString msg;
+	{
+		OSVERSIONINFOEXW osv = { sizeof(osv) };
+		typedef LONG(WINAPI* RtlGetVersionFn)(OSVERSIONINFOEXW*);
+		if (auto fn = (RtlGetVersionFn)::GetProcAddress(::GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion")) {
+			fn(&osv);
+		}
+		msg.Format(L"---- MPC-BE BDMenu %s | %s | Windows %u.%u.%u",
+			BDNavPlayerVersion().GetString(), BDNavUTF8ToW(lib.bdnav_lib_version()).GetString(),
+			osv.dwMajorVersion, osv.dwMinorVersion, osv.dwBuildNumber);
+		BDNavLog(msg);
+	}
 	msg.Format(L"Navigation mode: \"%s\" titles=%d HDMV=%d BD-J=%d%s region=%d | %s",
 		m_strLabel.GetString(), di.num_titles, di.num_hdmv_titles, di.num_bdj_titles,
 		m_bBDJDisc ? L" (bundled Java 17)" : L"", region, root.GetString());
@@ -377,29 +449,10 @@ CString CBDNavigator::PrepareClipInfoPath()
 		m_graphPG = pg ? atoi(pg + 4) : 0;
 	}
 
-	std::vector<uint8_t> data(16 * 1024 * 1024);
-	const CStringA rel = CStringA("BDMV/CLIPINF/") + clip + ".clpi";
-	const int n = lib.bdnav_read_file(m_nav, rel, data.data(), (int)data.size());
-	if (n <= 0) {
-		BDNavLog(L"clip info: cannot read " + CString(rel));
+	if (WriteClipInfoFile(clip).IsEmpty()) {
 		return L"";
 	}
-
-	const CString bdmv = m_strTempDir + L"\\BDMV";
-	::CreateDirectoryW(bdmv, nullptr);
-	::CreateDirectoryW(bdmv + L"\\CLIPINF", nullptr);
-	::CreateDirectoryW(bdmv + L"\\STREAM", nullptr);
-	const CString clpi = bdmv + L"\\CLIPINF\\" + clipW + L".clpi";
-	FILE* f = nullptr;
-	if (_wfopen_s(&f, clpi, L"wb") != 0 || !f) {
-		BDNavLog(L"clip info: cannot write " + clpi);
-		return L"";
-	}
-	fwrite(data.data(), 1, (size_t)n, f);
-	fclose(f);
-	m_tempFiles.push_back(clpi);
-
-	return bdmv + L"\\STREAM\\" + clipW + L".m2ts";
+	return m_strTempDir + L"\\BDMV\\STREAM\\" + clipW + L".m2ts";
 }
 
 void CBDNavigator::Close()
@@ -414,7 +467,7 @@ void CBDNavigator::Close()
 	if (nav) {
 		auto& lib = CBDNavLib::Get();
 		lib.bdnav_set_notify(nav, nullptr, nullptr);
-		lib.bdnav_close(nav);
+		CloseNavWithTimeout(nav);
 		{
 			CAutoLock lock(&m_csNav);
 			if (m_dumpFile) {
@@ -515,6 +568,16 @@ int CBDNavigator::ReadTS(BYTE* out, int outcap, bool& bEvent, bool& bFlush, std:
 		return -1;
 	}
 
+	if (m_bRebuildRequest.exchange(false) && !m_bSegmentEnd) {
+		// the splitter could not switch to the new clip: new graph from the current position
+		m_bSegmentEnd = true;
+		m_bRebuildPending = true;
+		QueueMarker();
+		if (m_hNotify) {
+			::PostMessageW(m_hNotify, WM_BDNAV_NOTIFY, kNotifyRebuild, 1);
+		}
+	}
+
 	if (m_bSegmentEnd) {
 		bFlush = m_bFlushRequest.exchange(false);
 		return kReadSegmentEnd;
@@ -544,8 +607,33 @@ int CBDNavigator::ReadTS(BYTE* out, int outcap, bool& bEvent, bool& bFlush, std:
 	if (m_bShowMarkerReq.exchange(false)) {
 		QueueMarker(kMarkMenuShow);   // stream time of the data read when the BD-J menu appeared
 	}
+	const DWORD dwReadStart = ::GetTickCount();
+	if (m_dwLastReadTick && m_nSlowReadBudget > 0) {
+		const DWORD gap = dwReadStart - m_dwLastReadTick;
+		if (gap > 150) {
+			m_nSlowReadBudget--;
+			// diagnostics: delivered video time alongside the read gap -- if it kept climbing through
+			// the gap, the renderer still had buffered frames (no visible effect); if it stayed flat,
+			// playback genuinely froze on screen for that long (a real, visible stall).
+			CString m;
+			m.Format(L"disc I/O: %u ms since the previous read (possible seek stall), title time %.1f s, read %.1f MB, video delivered to %.1f s",
+				gap, CBDNavLib::Get().bdnav_tell_time(m_nav) / 90000.0, m_total / 1048576.0, GetDeliveredVideoTime() / 1e7);
+			BDNavLog(m);
+		}
+	}
 	uint32_t rflags = 0;
 	const int r = CBDNavLib::Get().bdnav_read_ex(m_nav, out, want, &ev, &rflags);
+	{
+		const DWORD dwReadMs = ::GetTickCount() - dwReadStart;
+		if (dwReadMs > 150 && m_nSlowReadBudget > 0) {
+			m_nSlowReadBudget--;
+			CString m;
+			m.Format(L"disc I/O: bdnav_read_ex() took %u ms (possible seek stall), title time %.1f s, read %.1f MB, video delivered to %.1f s",
+				dwReadMs, CBDNavLib::Get().bdnav_tell_time(m_nav) / 90000.0, m_total / 1048576.0, GetDeliveredVideoTime() / 1e7);
+			BDNavLog(m);
+		}
+		m_dwLastReadTick = ::GetTickCount();
+	}
 	if ((rflags & BDNAV_READ_POS_JUMP) && m_bJumpEventPending) {
 		m_bJumpEventPending = false;   // the jump was announced by an event (marker already queued)
 		rflags &= ~BDNAV_READ_POS_JUMP;
@@ -555,6 +643,7 @@ int CBDNavigator::ReadTS(BYTE* out, int outcap, bool& bEvent, bool& bFlush, std:
 	if ((rflags & BDNAV_READ_POS_JUMP) && ev.event == BDNAV_EV_NONE && m_bBDJDisc) {
 		// BD-J moved the playback position without telling us: new time anchor for the progress bar
 		QueueMarker();
+		QueueBoundary();
 		if (m_bVerbose && m_logBudget > 0) {
 			m_logBudget--;
 			BDNavLog(L"read position jumped without an event (BD-J) -> new time anchor");
@@ -567,6 +656,9 @@ int CBDNavigator::ReadTS(BYTE* out, int outcap, bool& bEvent, bool& bFlush, std:
 		if (ev.event == BDNAV_EV_ENCRYPTED) {
 			return -1;
 		}
+		if (ev.event == BDNAV_EV_PLAYLIST && !m_bSegmentEnd) {
+			m_bLeftMenuTitle = false;   // same format: the graph continues, nothing to drop
+		}
 		if (m_bSegmentEnd) {
 			// the data returned with the boundary event belongs to the new clip
 			if (r > 0) {
@@ -576,8 +668,12 @@ int CBDNavigator::ReadTS(BYTE* out, int outcap, bool& bEvent, bool& bFlush, std:
 			m_bRebuildPending = true;
 			// a user jump (menu button, top menu) into another format: the old data is obsolete -> rebuild now
 			// (by bytes, not time: the disc reads far ahead, e.g. Odyssey PLAY -> 21 s of warnings read in 0.2 s)
-			const bool bNow = bFlush || (m_dwLastFlushTick && ::GetTickCount() - m_dwLastFlushTick < 3000
+			const bool bNow = bFlush || m_bLeftMenuTitle || (m_dwLastFlushTick && ::GetTickCount() - m_dwLastFlushTick < 3000
 				&& m_total - m_flushTotal < 1024 * 1024);
+			if (m_bLeftMenuTitle && !bFlush) {
+				BDNavLog(L"stream: the menu title was left -> new graph now (buffered menu data dropped)");
+			}
+			m_bLeftMenuTitle = false;
 			if (m_hNotify) {
 				::PostMessageW(m_hNotify, WM_BDNAV_NOTIFY, kNotifyRebuild, bNow ? 1 : 0);
 			}
@@ -586,6 +682,7 @@ int CBDNavigator::ReadTS(BYTE* out, int outcap, bool& bEvent, bool& bFlush, std:
 	}
 	if (r < 0) {
 		BDNavLog(L"bd_read() error, end of navigation");
+		m_bNavEnded = true;
 		FlushLibLog();
 		if (!m_bMenuSeen && !m_bFallbackPosted && ::GetTickCount() - m_dwPlayTick < 20000 && m_hNotify) {
 			m_bFallbackPosted = true;
@@ -595,6 +692,9 @@ int CBDNavigator::ReadTS(BYTE* out, int outcap, bool& bEvent, bool& bFlush, std:
 		return -1;
 	}
 	bFlush = m_bFlushRequest.exchange(false);
+	if (bFlush) {
+		m_dwSeekWake = 0;   // the seek reached the reader: normal read-ahead limits again
+	}
 	if (!m_pendingMarkers.empty()) {
 		markers.insert(markers.end(), m_pendingMarkers.begin(), m_pendingMarkers.end());
 		m_pendingMarkers.clear();
@@ -610,6 +710,7 @@ int CBDNavigator::ReadTS(BYTE* out, int outcap, bool& bEvent, bool& bFlush, std:
 	DumpData(out, r);
 
 	CheckAutoMenu();
+	CheckHoverHeartbeat();
 
 	if (::GetTickCount() - m_dwLibLogTick > 1000) {
 		FlushLibLog();
@@ -626,6 +727,10 @@ void CBDNavigator::HandleEvent(const BDNAV_EVENT& ev)
 
 	switch (ev.event) {
 	case BDNAV_EV_TITLE: {
+		if ((m_titleFlags & BDNAV_TITLE_INTERACTIVE) && m_title != (int)ev.param && !m_bNaturalEnd) {
+			// leaving the menu (e.g. PLAY): the buffered menu background loop is not needed any more
+			m_bLeftMenuTitle = true;
+		}
 		m_title = (int)ev.param;
 		m_titleTick = ::GetTickCount();
 		m_titleBytes = m_total;
@@ -640,6 +745,21 @@ void CBDNavigator::HandleEvent(const BDNAV_EVENT& ev)
 		if ((int)ev.param != m_keyInterest) {
 			m_keyInterest = (int)ev.param;
 			bLog = true;
+		}
+		break;
+	case BDNAV_EV_UO_MASK_CHANGED:
+		if ((int)ev.param != m_uoMask) {
+			m_uoMask = (int)ev.param;
+			bLog = true;
+			// decode exactly the three bits that would explain "select=1/activate=1 logged but
+			// nothing happens" -- BLURAY_UO_SELECT_BUTTON_MASK / ACTIVATE_BUTTON_MASK / SELECT_AND_ACTIVATE_MASK
+			CString masked;
+			if (ev.param & 0x10000) { masked += L"select "; }
+			if (ev.param & 0x20000) { masked += L"activate "; }
+			if (ev.param & 0x40000) { masked += L"select-and-activate "; }
+			if (!masked.IsEmpty()) {
+				extra.Format(L" (disc now masks: %s-- clicks may be silently rejected)", masked.GetString());
+			}
 		}
 		break;
 	case BDNAV_EV_PLAYLIST: {
@@ -692,6 +812,8 @@ void CBDNavigator::HandleEvent(const BDNAV_EVENT& ev)
 	}
 	case BDNAV_EV_SEEK:
 		bJump = true;
+		bLog = true;   // disc-initiated seeks (BD-J resume bookmarks, chapter menus) matter for the log
+		extra.Format(L" -> title time %.1f s", lib.bdnav_tell_time(m_nav) / 90000.0);
 		break;
 	case BDNAV_EV_POPUP:
 		m_popupAvail = (int)ev.param;
@@ -702,6 +824,9 @@ void CBDNavigator::HandleEvent(const BDNAV_EVENT& ev)
 
 	if (ev.event == BDNAV_EV_PLAYLIST || ev.event == BDNAV_EV_SEEK) {
 		QueueMarker();
+	}
+	if (ev.event == BDNAV_EV_PLAYLIST || ev.event == BDNAV_EV_PLAYITEM || ev.event == BDNAV_EV_SEEK) {
+		QueueBoundary();   // the time stamps of the data that follows start somewhere else
 	}
 	if (ev.event == BDNAV_EV_PLAYLIST || ev.event == BDNAV_EV_SEEK || ev.event == BDNAV_EV_PLAYITEM
 			|| ev.event == BDNAV_EV_TITLE || ev.event == BDNAV_EV_PLAYLIST_STOP) {
@@ -739,7 +864,9 @@ void CBDNavigator::HandleEvent(const BDNAV_EVENT& ev)
 		extra += L" [flush: first playlist after the jump]";
 	}
 
-	if (ev.event == BDNAV_EV_IDLE || ev.event == BDNAV_EV_STILL_TIME || ev.event == BDNAV_EV_UO_MASK_CHANGED) {
+	// UO_MASK_CHANGED is handled above (logged only on an actual bit change, like KEY_INTEREST_TABLE) --
+	// do not blanket-suppress it here, or a real mask change (e.g. select/activate newly masked) is lost.
+	if (ev.event == BDNAV_EV_IDLE || ev.event == BDNAV_EV_STILL_TIME) {
 		bLog = false;   // repeated many times per second
 	}
 	const bool bRepeat = (ev.event == BDNAV_EV_END_OF_TITLE && m_lastEvent == BDNAV_EV_END_OF_TITLE);
@@ -752,10 +879,21 @@ void CBDNavigator::HandleEvent(const BDNAV_EVENT& ev)
 	default:
 		break;
 	}
-	if (bLog && !bRepeat && m_logBudget > 0) {
-		m_logBudget--;
+	// diagnostics: a short post-click window (armed by Mouse() on a successful activate) shows every
+	// event -- including the ones silenced above as "repeated many times per second" -- so a click
+	// that produces no visible effect can be told apart from one that produces no effect AT ALL.
+	const int postClickBudget = m_nPostClickEventBudget.load();
+	const bool bPostClick = postClickBudget > 0;
+	if (bPostClick) {
+		m_nPostClickEventBudget.fetch_sub(1);
+	}
+	if ((bLog || bPostClick) && !bRepeat && (m_logBudget > 0 || bPostClick)) {
+		if (!bPostClick) {
+			m_logBudget--;
+		}
 		CString m;
-		m.Format(L"event %s %u%s (read %.1f MB)", EventName(ev.event), ev.param, extra.GetString(), m_total / 1048576.0);
+		m.Format(L"%sevent %s %u%s (read %.1f MB)", bPostClick ? L"post-click: " : L"",
+			EventName(ev.event), ev.param, extra.GetString(), m_total / 1048576.0);
 		BDNavLog(m);
 	}
 }
@@ -786,6 +924,18 @@ bool CBDNavigator::ClipSig(int playlist, int item, CString& v, CString& a)
 	return true;
 }
 
+static CString BDNavVideoCodecs(const CString& v)
+{
+	// "1011=HEVC/f8 1015=HEVC/f6" -> "1011=HEVC 1015=HEVC" (resolution / frame rate: handled by the decoder)
+	CString r;
+	int pos = 0;
+	for (CString t = v.Tokenize(L" ", pos); !t.IsEmpty(); t = v.Tokenize(L" ", pos)) {
+		const int slash = t.Find(L'/');
+		r += (r.IsEmpty() ? L"" : L" ") + (slash > 0 ? t.Left(slash) : t);
+	}
+	return r;
+}
+
 bool CBDNavigator::CheckFormatChange(CString& extra)
 {
 	// m_csNav held
@@ -793,42 +943,147 @@ bool CBDNavigator::CheckFormatChange(CString& extra)
 	if (m_bSegmentEnd || !m_bGraphSig || !ClipSig(m_playlist, m_playitem, v, a)) {
 		return false;
 	}
-	bool bRebuild = (v != m_graphSigV);
+	char clip[16] = {};
+	char desc[1024] = {};
+	CBDNavLib::Get().bdnav_get_clip_info(m_nav, (uint32_t)m_playlist, (uint32_t)std::max(m_playitem, 0), clip, sizeof(clip), desc, sizeof(desc));
+	const char* pg = strstr(desc, " PG:");
+	const int nPG = pg ? atoi(pg + 4) : 0;
+
+	bool bNewAudio = false;
 	int pos = 0;
 	for (CString t = a.Tokenize(L" ", pos); !t.IsEmpty(); t = a.Tokenize(L" ", pos)) {
 		if ((L" " + m_graphSigA + L" ").Find(L" " + t + L" ") < 0) {
-			bRebuild = true;   // a new audio stream (the current graph has no pin for it)
+			bNewAudio = true;   // a new audio stream or another coding type on a PID
 		}
 	}
-	// a clip with PG subtitles while the graph has none: rebuild so that they can be shown
-	char clip[16] = {};
-	char desc[1024] = {};
-	if (!bRebuild && CBDNavLib::Get().bdnav_get_clip_info(m_nav, (uint32_t)m_playlist, (uint32_t)std::max(m_playitem, 0), clip, sizeof(clip), desc, sizeof(desc))) {
-		const char* pg = strstr(desc, " PG:");
-		if (pg && atoi(pg + 4) > 0 && m_graphPG == 0) {
-			bRebuild = true;
+	if (v == m_graphSigV && !bNewAudio && !(nPG > 0 && m_graphPG == 0)) {
+		return false;
+	}
+
+	// the graph stays if the video codec stays: the splitter takes the new audio / subtitle streams
+	// from the clip info and switches the audio decoder in-band (P3-2)
+	CString why;
+	if (!m_bSoftSwitch) {
+		why = L"switching in the running graph disabled (bdnav_nosoftswitch.txt)";
+	} else if (BDNavVideoCodecs(v) != BDNavVideoCodecs(m_graphSigV)) {
+		why = L"other video codec";
+	} else if (m_graphSigA.IsEmpty() != a.IsEmpty()) {
+		why = a.IsEmpty() ? L"no audio in the new clip" : L"the graph has no audio";
+	}
+	CString clpi;
+	if (why.IsEmpty()) {
+		clpi = clip[0] ? WriteClipInfoFile(clip) : CString();
+		if (clpi.IsEmpty()) {
+			why = L"clip info not available";
 		}
 	}
-	if (!bRebuild) {
+	m_graphSigV = v;
+	m_graphSigA = a;
+	m_graphPG   = nPG;
+
+	if (why.IsEmpty()) {
+		Marker m = {};
+		m.flags    = kMarkClipChange;
+		m.clipInfo = clpi;
+		m_pendingMarkers.push_back(m);
+		extra += L" [format change -> switched in the running graph]";
+		return true;
+	}
+
+	m_bSegmentEnd = true;
+	QueueMarker();     // time anchor for the first data of the new graph
+	extra += L" [format change -> rebuild graph: " + why + L"]";
+	return true;
+}
+
+CString CBDNavigator::WriteClipInfoFile(const char* clip)
+{
+	// m_csNav held
+	if (!m_nav || m_strTempDir.IsEmpty() || !clip || !clip[0]) {
+		return L"";
+	}
+	auto& lib = CBDNavLib::Get();
+	std::vector<uint8_t> data(16 * 1024 * 1024);
+	const CStringA rel = CStringA("BDMV/CLIPINF/") + clip + ".clpi";
+	const int n = lib.bdnav_read_file(m_nav, rel, data.data(), (int)data.size());
+	if (n <= 0) {
+		BDNavLog(L"clip info: cannot read " + CString(rel));
+		return L"";
+	}
+
+	const CString bdmv = m_strTempDir + L"\\BDMV";
+	::CreateDirectoryW(bdmv, nullptr);
+	::CreateDirectoryW(bdmv + L"\\CLIPINF", nullptr);
+	::CreateDirectoryW(bdmv + L"\\STREAM", nullptr);
+	const CString clpi = bdmv + L"\\CLIPINF\\" + BDNavUTF8ToW(clip) + L".clpi";
+	FILE* f = nullptr;
+	if (_wfopen_s(&f, clpi, L"wb") != 0 || !f) {
+		BDNavLog(L"clip info: cannot write " + clpi);
+		return L"";
+	}
+	fwrite(data.data(), 1, (size_t)n, f);
+	fclose(f);
+	if (std::find(m_tempFiles.begin(), m_tempFiles.end(), clpi) == m_tempFiles.end()) {
+		m_tempFiles.push_back(clpi);
+	}
+	return clpi;
+}
+
+void CBDNavigator::OnClipChangeDone(HRESULT hr)
+{
+	// splitter (demux) thread
+	if (FAILED(hr)) {
+		RequestRebuild(L"the running graph cannot switch to the new clip");
+	} else {
+		m_dwSoftSwitchTick = ::GetTickCount() | 1;
+		if (m_hNotify) {
+			::PostMessageW(m_hNotify, WM_BDNAV_NOTIFY, kNotifyStreams, 0);
+		}
+	}
+}
+
+bool CBDNavigator::RequestRebuild(LPCWSTR why)
+{
+	CAutoLock lock(&m_csNav);
+	if (!m_nav || !m_bPlaying || m_bSegmentEnd) {
 		return false;
 	}
 	m_bSegmentEnd = true;
-	m_graphSigV = v;
-	m_graphSigA = a;
+	m_bRebuildPending = true;
+	m_dwSoftSwitchTick = 0;
+	QueueMarker();   // time anchor for the first data of the new graph
+	BDNavLog(CString(L"stream: ") + why + L" -> new playback graph now");
+	if (m_hNotify) {
+		::PostMessageW(m_hNotify, WM_BDNAV_NOTIFY, kNotifyRebuild, 1);
+	}
+	return true;
+}
+
+void CBDNavigator::ShiftStreamTimes(REFERENCE_TIME rtDelta)
+{
 	{
-		const char* pg = strstr(desc, " PG:");
-		m_graphPG = pg ? atoi(pg + 4) : 0;   // desc may be empty if bRebuild was decided before reading it
-		if (!desc[0]) {
-			char d2[1024] = {};
-			if (CBDNavLib::Get().bdnav_get_clip_info(m_nav, (uint32_t)m_playlist, (uint32_t)std::max(m_playitem, 0), clip, sizeof(clip), d2, sizeof(d2))) {
-				const char* pg2 = strstr(d2, " PG:");
-				m_graphPG = pg2 ? atoi(pg2 + 4) : 0;
-			}
+		CAutoLock lock(&m_csAnchor);
+		for (auto& a : m_anchors) {
+			a.rt += rtDelta;
 		}
 	}
-	QueueMarker();     // time anchor for the first data of the new graph
-	extra += L" [format change -> rebuild graph]";
-	return true;
+	{
+		CAutoLock lock(&m_csPlane);
+		if (m_rtShowAt >= 0) {
+			m_rtShowAt = std::max<REFERENCE_TIME>(0, m_rtShowAt + rtDelta);
+		}
+	}
+}
+
+void CBDNavigator::QueueBoundary()
+{
+	// m_csNav held
+	if (m_bSegmentEnd) {
+		return;   // the next graph starts with this data anyway
+	}
+	Marker m = {};
+	m.flags = kMarkClipChange;   // empty clipInfo: time stamps only
+	m_pendingMarkers.push_back(m);
 }
 
 int CBDNavigator::GetDiscAudioPid()
@@ -904,9 +1159,17 @@ void CBDNavigator::BeginSegment()
 	{
 		CAutoLock lock(&m_csNav);
 		m_bSegmentEnd = false;
+		m_bLeftMenuTitle = false;
 		DumpNewSegment();
 	}
 	m_bRebuildPending = false;
+	m_traceBudget = std::max(m_traceBudget, 60);     // keep tracing clip boundaries / menu timing across graphs
+	m_nSlowReadBudget = std::max(m_nSlowReadBudget, 60);
+	{
+		// a menu that waited for this graph: its data comes first now
+		CAutoLock lockP(&m_csPlane);
+		m_bShowGate = false;
+	}
 	CAutoLock lock(&m_csAnchor);
 	m_anchors.clear();
 	m_bSeekPending = false;
@@ -996,6 +1259,35 @@ void CBDNavigator::CheckAutoMenu()
 	}
 }
 
+void CBDNavigator::CheckHoverHeartbeat()
+{
+	// m_csNav held. Diagnostic only: periodically re-check the IG hit-test at the cursor's last known
+	// position while it sits still on an interactive HDMV title with no click -- the normal mouse-move
+	// path (CBDNavigator::Mouse) only runs when Windows actually sends a new position, so a cursor that
+	// truly never moves produces nothing there to log. This runs from the reader thread instead, which
+	// ticks every read regardless of mouse activity, so it can show whether the disc's own highlighted
+	// button under that pixel ever changes (menu animation, state machine) even though the mouse didn't.
+	if (m_nHoverTraceBudget <= 0 || m_bBDJTitle || !(m_titleFlags & BDNAV_TITLE_INTERACTIVE)) {
+		return;
+	}
+	if (m_lastMouseX < 0 || m_lastMouseY < 0) {
+		return;
+	}
+	const DWORD now = ::GetTickCount();
+	if (m_dwLastHoverLogTick && now - m_dwLastHoverLogTick < 5000) {
+		return;
+	}
+	m_dwLastHoverLogTick = now;
+	m_nHoverTraceBudget--;
+	// re-querying bdnav_mouse_select with the same coordinates does not move the cursor on the disc's
+	// side; it only re-evaluates the hit test, same as libbluray does on any repeated mouse event
+	const int r = CBDNavLib::Get().bdnav_mouse_select(m_nav, -1, m_lastMouseX, m_lastMouseY);
+	CString m;
+	m.Format(L"menu idle: cursor at (%d,%d) hit=%d, %u ms since last input, read %.1f MB",
+		m_lastMouseX, m_lastMouseY, r, m_dwUserActionTick ? now - m_dwUserActionTick : 0, m_total / 1048576.0);
+	BDNavLog(m);
+}
+
 void CBDNavigator::QueueMarker(uint32_t extraFlags)
 {
 	// m_csNav held
@@ -1021,6 +1313,12 @@ REFERENCE_TIME CBDNavigator::GetStreamTime()
 {
 	CAutoLock lock(&m_csReader);
 	return m_pReader ? m_pReader->GetStreamTimeNow() : 0;
+}
+
+REFERENCE_TIME CBDNavigator::GetDeliveredVideoTime()
+{
+	CAutoLock lock(&m_csReader);
+	return m_pReader ? m_pReader->GetDeliveredVideoNow() : 0;
 }
 
 void CBDNavigator::AddAnchor(REFERENCE_TIME rtStream, const Marker& m)
@@ -1074,7 +1372,12 @@ bool CBDNavigator::GetTitlePos(REFERENCE_TIME& pos, REFERENCE_TIME& dur)
 	bool menu;
 	{
 		CAutoLock lock(&m_csPlane);
-		menu = m_planeVisible;
+		// a menu that just closed counts for 3 s: e.g. Universal intro -> "resume" closes the dialog and the
+		// disc starts the movie a moment later (no seek bar flash for the 24 s intro clip)
+		menu = m_planeVisible || (m_dwPlaneHideTick && ::GetTickCount() - m_dwPlaneHideTick < 3000);
+	}
+	if (m_bRebuildPending) {
+		menu = true;   // the graph is about to be replaced: keep the seek bar state of a menu clip
 	}
 	const REFERENCE_TIME now = GetStreamTime();
 	CAutoLock lock(&m_csAnchor);
@@ -1089,6 +1392,9 @@ bool CBDNavigator::GetTitlePos(REFERENCE_TIME& pos, REFERENCE_TIME& dur)
 		if (cur && !m_bSeekPending) {
 			if (cur->flags & (kMarkTopMenu | kMarkInteractive)) {
 				return true;   // top menu / interactive title: no seek bar
+			}
+			if (cur->dur > 0 && cur->dur < 60 * UNITS) {
+				return true;   // logos, warnings, short intros (< 1 min): no seek bar
 			}
 			if ((cur->flags & kMarkBDJ) && cur->dur < (REFERENCE_TIME)kLongTitle90k * 1000 / 9 && menu) {
 				return true;   // BD-J menu over a short clip (e.g. language selection)
@@ -1155,6 +1461,7 @@ bool CBDNavigator::SeekTitle(REFERENCE_TIME pos)
 		return false;
 	}
 	m_bFlushRequest = true;
+	m_dwSeekWake = ::GetTickCount() | 1;
 	QueueMarker();
 	{
 		CAutoLock lockA(&m_csAnchor);
@@ -1218,12 +1525,27 @@ void CBDNavigator::OnNotify(int plane, int reason)
 					cv.bottom = std::min(dr.bottom, newBox.bottom);
 				}
 				m_planeBox = newBox;
-				if (!m_planeVisible && p.argb_source && !m_bOverlayOn && m_bPlaying) {
+				if (!m_planeVisible && !m_bOverlayOn && m_bPlaying) {
 					// BD-J menu appears: if the disc moved there by itself (no input), it is ahead of the
-					// video by the read-ahead -> hold it back until that data plays
+					// video by the read-ahead -> hold it back until that data plays. Any menu that belongs to
+					// the next graph (the current one still plays out the old clip) waits for that graph.
 					const DWORD now = ::GetTickCount();
 					const DWORD lastInput = std::max(m_dwInputTick, m_dwUserActionTick);
-					if ((!lastInput || now - lastInput > 1500) && GetStreamTime() > 0) {
+					// (BD-J Xlets often draw the next menu 2-3 s after the key that started it: still "after input")
+					// GetStreamTime() > 0 used to stand in for "the disc has actually started presenting
+					// something"; it reads 0 for the whole intro clip right after Run(), the one case this
+					// guard exists for, so it let the very first menu button through immediately. Use the
+					// real one-shot paint signal from CChildView::OnPaint (via SetRealPaintSeen) instead.
+					const bool bHold = (p.argb_source && (!lastInput || now - lastInput > 5000) && m_bRealPaintSeen.load()) || m_bRebuildPending;
+					if (m_traceBudget > 0) {
+						m_traceBudget--;
+						CString m;
+						m.Format(L"menu plane: appears, %s (since input %d ms, rebuild pending %d, stream time %.3f s, real paint seen %d)",
+							bHold ? L"held back for its data to play" : L"shown immediately",
+							lastInput ? (int)(now - lastInput) : -1, (int)m_bRebuildPending, GetStreamTime() / 1e7, (int)m_bRealPaintSeen.load());
+						BDNavLog(m);
+					}
+					if (bHold) {
 						m_bShowGate = true;
 						m_dwGateTick = now;
 						m_rtShowAt = -1;
@@ -1232,6 +1554,20 @@ void CBDNavigator::OnNotify(int plane, int reason)
 				}
 				m_planeVisible = true;
 				m_bPlaneSynced = true;
+				// diagnostics: every IG update while the menu is already visible (a SET_BUTTON_PAGE-style
+				// page switch within the same menu, e.g. clicking "Episodes" to enter its sub-list, does
+				// NOT retrigger the "menu plane: appears" log above -- that only fires on invisible->visible).
+				// Logging the plane size and the exact dirty rect on every flush shows whether the disc's
+				// own content actually changed after a click, and whether the plane kept the SAME w/h our
+				// mouse hit-test maps screen coordinates against (a size/geometry change there would explain
+				// clicks that used to land on a button silently missing everything afterwards).
+				if (m_nPlaneUpdateTraceBudget > 0) {
+					m_nPlaneUpdateTraceBudget--;
+					CString m;
+					m.Format(L"menu plane: update %dx%d, dirty (%d,%d)-(%d,%d), box (%d,%d)-(%d,%d), partial=%d",
+						p.w, p.h, dr.left, dr.top, dr.right, dr.bottom, newBox.left, newBox.top, newBox.right, newBox.bottom, (int)partial);
+					BDNavLog(m);
+				}
 
 				// convert once: premultiplied colour, inverted alpha (MPC subpicture format)
 				for (int y = cv.top; y < cv.bottom; y++) {
@@ -1255,6 +1591,9 @@ void CBDNavigator::OnNotify(int plane, int reason)
 				}
 			} else {
 				// empty flush / hide / close: keep the last content (the main thread hides it after a short delay)
+				if (m_planeVisible) {
+					m_dwPlaneHideTick = ::GetTickCount();
+				}
 				m_planeVisible = false;
 				m_bPlaneSynced = false;
 				m_bShowGate = false;
@@ -1341,6 +1680,9 @@ bool CBDNavigator::IsRenderPending()
 bool CBDNavigator::ShowGateOpen()
 {
 	// m_csPlane held
+	if (m_bRebuildPending) {
+		return false;   // the menu belongs to the next graph (the old one plays out its data first)
+	}
 	if (!m_bShowGate) {
 		return true;
 	}
@@ -1349,7 +1691,7 @@ bool CBDNavigator::ShowGateOpen()
 		m_bShowGate = false;
 		if (m_bVerbose) {
 			CString m;
-			m.Format(L"BD-J menu shown %s (%u ms after it was drawn)", timeout ? L"(timeout)" : L"in sync with the video", ::GetTickCount() - m_dwGateTick);
+			m.Format(L"menu shown %s (%u ms after it was drawn)", timeout ? L"(timeout)" : L"in sync with the video", ::GetTickCount() - m_dwGateTick);
 			BDNavLog(m);
 		}
 		return true;
@@ -1408,6 +1750,17 @@ bool CBDNavigator::Mouse(int x, int y, int vw, int vh, bool bClick)
 	const int px = MulDiv(x, pw, vw);
 	const int py = MulDiv(y, ph, vh);
 	if (px < 0 || py < 0 || px >= pw || py >= ph) {
+		// diagnostics: a CLICK rejected here is completely invisible today -- no log, just a silent
+		// no-op -- which looks identical, from the log's point of view, to "nothing happened" whether
+		// the disc genuinely has no button there or our screen->plane mapping has drifted after a
+		// page change. Only log clicks (not every hover move) to stay cheap.
+		if (bClick && m_nClickTraceBudget > 0) {
+			m_nClickTraceBudget--;
+			CString m;
+			m.Format(L"mouse click (%d,%d) -> plane coords (%d,%d) outside plane %dx%d (rejected before hit test)",
+				x, y, px, py, pw, ph);
+			BDNavLog(m);
+		}
 		return false;
 	}
 
@@ -1419,11 +1772,31 @@ bool CBDNavigator::Mouse(int x, int y, int vw, int vh, bool bClick)
 	if (!bClick && px == m_lastMouseX && py == m_lastMouseY) {
 		return false;
 	}
+	if (bClick && px == m_lastMouseX && py == m_lastMouseY && m_nClickTraceBudget > 0) {
+		// diagnostics: a click at the SAME plane position as the last processed mouse event does
+		// still fall through to bdnav_mouse_select/bdnav_user_input below (the dedupe above only
+		// skips non-click moves) -- this line just marks that case so the trail isn't ambiguous
+		// when reading the log, no behavior change.
+		m_nClickTraceBudget--;
+		BDNavLog(L"mouse click at the same plane position as the last tracked move (re-querying the disc anyway)");
+	}
 	m_lastMouseX = px;
 	m_lastMouseY = py;
 
 	m_dwInputTick = ::GetTickCount();
 	const int r = lib.bdnav_mouse_select(m_nav, -1, px, py);
+	// diagnostics: a trail of hit-test TRANSITIONS as the mouse moves across the menu (not every
+	// move, only when the result changes) -- shows whether the disc ever reports a button anywhere
+	// in the submenu after a page change, without the 1-sample-every-5s blind spot of the separate
+	// idle heartbeat. HDMV only in practice: the BD-J branch below returns early on hover, so this
+	// line is reached for a move there too, but BD-J menus rarely track hover this way anyway.
+	if (r != m_lastHoverHit && m_nHoverTransitionTraceBudget > 0) {
+		m_nHoverTransitionTraceBudget--;
+		CString m;
+		m.Format(L"mouse hover (%d,%d) hit test %d -> %d%s", px, py, m_lastHoverHit, r, bClick ? L" (on a click)" : L"");
+		BDNavLog(m);
+		m_lastHoverHit = r;
+	}
 	if (m_bBDJTitle) {
 		// BD-J menus are made for the remote control and rarely handle the mouse:
 		// a click activates the button under the cursor if the disc reports one, otherwise it is ENTER
@@ -1441,12 +1814,40 @@ bool CBDNavigator::Mouse(int x, int y, int vw, int vh, bool bClick)
 	}
 	if (bClick) {
 		int r2 = -100;
+		// diagnostics: title position (90kHz) and chapter right before/after the activate call --
+		// if the disc's button command actually did something (a chapter/title jump), the position
+		// or chapter should move even when no PLAYLIST/TITLE/SEEK event reaches our event loop for it
+		// (some button commands are simple GPR writes or intra-title jumps that may not surface as
+		// one of the events we currently log). If both stay frozen, the activate truly did nothing.
+		const uint64_t tBefore = lib.bdnav_tell_time(m_nav);
+		const uint32_t chBefore = lib.bdnav_get_current_chapter(m_nav);
 		if (r > 0) {
 			UserAction();
 			r2 = lib.bdnav_user_input(m_nav, -1, BDNAV_KEY_MOUSE_ACTIVATE);
+			// diagnostics: "night manager" style report -- select+activate both succeed but nothing
+			// visible follows for many clicks in a row. Normal activity like UO_MASK_CHANGED/IDLE is
+			// silenced in HandleEvent() as noise; open a short window where even those are logged, to
+			// see whether the disc does react internally (just not on screen) or truly does nothing.
+			m_nPostClickEventBudget = 20;
 		}
+		const uint64_t tAfter = lib.bdnav_tell_time(m_nav);
+		const uint32_t chAfter = lib.bdnav_get_current_chapter(m_nav);
 		CString m;
-		m.Format(L"mouse click (%d,%d) select=%d activate=%d", px, py, r, r2);
+		// diagnostics: the cached plane state THIS click's px,py was computed against (pw/ph above,
+		// m_planeBox/m_planeVisible here) -- a click that hits a button (select=1) but produces no
+		// visible effect could be clicking the right pixel against a STALE geometry (if the plane
+		// stopped sending OV_FLUSH updates after a page change, m_planeBox/m_planeVisible would be
+		// frozen from before that change while the disc's real button layout had already moved on).
+		RECT boxNow;
+		bool visNow;
+		{
+			CAutoLock lockP(&m_csPlane);
+			boxNow = m_planeBox;
+			visNow = m_planeVisible;
+		}
+		m.Format(L"mouse click (%d,%d) select=%d activate=%d (plane %dx%d, visible=%d, box (%ld,%ld)-(%ld,%ld), title pos %.3f -> %.3f s, chapter %u -> %u)",
+			px, py, r, r2, pw, ph, (int)visNow, boxNow.left, boxNow.top, boxNow.right, boxNow.bottom,
+			tBefore / 90000.0, tAfter / 90000.0, chBefore, chAfter);
 		BDNavLog(m);
 		FlushLibLog();
 	}
