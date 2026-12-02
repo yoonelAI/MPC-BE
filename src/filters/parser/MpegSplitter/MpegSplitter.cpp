@@ -1765,6 +1765,29 @@ bool CMpegSplitterFilter::DemuxLoop()
 		CString m;
 		m.Format(L"splitter: demux loop ended at byte %I64d (hr 0x%08x, read 0x%08x)", m_pFile->GetPos(), hr, m_pFile->GetLastReadError());
 		OnBDNavLog(m);
+		// diagnostics: a track's pending CPacket in pPackets is only known to be COMPLETE once the
+		// next frame's PES header arrives for that track (HandleMPEGPacket delivers the PREVIOUS
+		// packet at that point) -- for the very last frame before this loop ends there is no "next"
+		// header, so completeness is never actually confirmed; the flush loop right below delivers it
+		// anyway purely because bSyncPoint (set from the PES header at creation, not from completeness)
+		// is true. If the BD-Nav clip boundary happens to fall a few TS packets before this video
+		// access unit's last bytes were actually read, this is exactly the one frame whose size nothing
+		// else ever double-checks -- a plausible, concrete cause for a decode-level artifact (e.g. a
+		// smeared/stretched frame) right at a clip's end. Logging size here (not changing behavior) is
+		// the first step to confirm or rule this out: compare against this track's otherwise-typical
+		// frame size on a future recurrence of the "stretched text" report.
+		for (const auto& pPacket : pPackets) {
+			const auto& p = pPacket.second;
+			if (!p) {
+				continue;
+			}
+			const bool bVideo = m_pFile->m_streams[CMpegSplitterFile::stream_type::video].GetStream(p->TrackNumber) != nullptr;
+			CString m2;
+			m2.Format(L"splitter: pending packet on track %u%s at loop end: %zu bytes, sync=%d%s",
+				p->TrackNumber, bVideo ? L" (video)" : L"", p->size(), (int)p->bSyncPoint,
+				(p->bSyncPoint && GetOutputPin(p->TrackNumber)) ? L" -> will be flushed" : L" -> dropped");
+			OnBDNavLog(m2);
+		}
 	}
 
 	for (auto& pPacket : pPackets) {
