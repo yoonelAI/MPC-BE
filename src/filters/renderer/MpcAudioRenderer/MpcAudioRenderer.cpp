@@ -33,6 +33,22 @@
 
 #include "filters/transform/MpaDecFilter/MpaDecFilter.h"
 
+// BDMenu D-9 (2026-12-08): optional log sink. The player sets it at startup (BDNavLib.cpp) so renderer
+// decisions appear in bdnav.log; it stays null in the standalone filter, where nothing is logged.
+void (*g_pfnMpcAudioRendererLog)(LPCWSTR line) = nullptr;
+
+// BDMenu D-9 (2026-12-08): "Blu-ray navigation is playing right now". Set by CBDNavigator::Open() and
+// cleared by Close() / the navigation-fallback path. Scoping the mix-format pin below to this flag
+// keeps ordinary file playback (MKV, MP4, audio) on the untouched code path -- the change is only
+// meant to stop the audio client from being torn down at a Blu-ray clip's format change.
+bool g_bMpcAudioRendererNavActive = false;
+
+// BDMenu H2 (2026-12-10): every D-9 measurement line (queue depth every 500 ms, underrun, the
+// all-zero sample scan, format change checks) is for Blu-ray navigation only. The sink is installed
+// for the whole process, so without the second condition ordinary file playback paid for the scan
+// on every buffer and wrote ~2 lines a second into bdnav.log.
+static inline bool D9Log() { return g_pfnMpcAudioRendererLog && g_bMpcAudioRendererNavActive; }
+
 // option names
 #define OPT_REGKEY_AudRend          L"Software\\MPC-BE Filters\\MPC Audio Renderer"
 #define OPT_SECTION_AudRend         L"Filters\\MPC Audio Renderer"
@@ -1514,6 +1530,22 @@ HRESULT CMpcAudioRenderer::Transform(IMediaSample *pMediaSample)
 
 	m_rtLastReceivedSampleTimeEnd = rtStart + SamplesToTime(lSize / m_pWaveFormatExInput->nBlockAlign, m_pWaveFormatExInput) / m_dRate;
 
+	// BDMenu D-9 (2026-12-08, measurement): first sample after a kept format change -- how far its
+	// start sits from the previous sample's end. ~0 means the decoder output is continuous and the
+	// stutter comes from somewhere else; ~41 ms means the hole between the two clips (26.187 s ->
+	// 26.228 s in the log) reaches the output unchanged, i.e. it is not something we drop.
+	if (m_bD9LogFirstSample) {
+		m_bD9LogFirstSample = false;
+		if (D9Log() && m_rtD9PrevSampleEnd != INVALID_TIME && rtStart != INVALID_TIME) {
+			CString m;
+			m.Format(L"audio renderer: format gap at kept change: prev end %.3f s, first pts %.3f s, gap %+lld ms",
+				m_rtD9PrevSampleEnd / 1e7, rtStart / 1e7,
+				(long long)((rtStart - m_rtD9PrevSampleEnd) / 10000));
+			g_pfnMpcAudioRendererLog(m);
+		}
+	}
+	m_rtD9PrevSampleEnd = m_rtLastReceivedSampleTimeEnd;
+
 	if (!m_pRenderClient) {
 		if (!m_pAudioClient) {
 			InitAudioClient();
@@ -1582,6 +1614,47 @@ HRESULT CMpcAudioRenderer::Transform(IMediaSample *pMediaSample)
 	int in_samples = lSize / m_pWaveFormatExInput->nBlockAlign;
 	int out_samples = in_samples;
 	UNREFERENCED_PARAMETER(out_samples);
+
+	// BDMenu D-9 (2026-12-09, measurement): is the decoder handing us silence? Measured on the raw
+	// decoder output, before the downmix. Every output-side indicator stayed healthy at the moment the
+	// user hears the dropout (queue full, no underrun, no gap, no clock jump), so the samples
+	// themselves are the only remaining suspect: zero here points at the decoder, a real signal here
+	// points at the 6 -> 2 downmix instead.
+	if (D9Log() && m_pWaveFormatExInput && lSize > 0 && rtStart != INVALID_TIME) {
+		bool bAllZero = true;
+		for (long i = 0; i < lSize; ++i) {
+			if (pInputBufferPointer[i]) { bAllZero = false; break; }
+		}
+		const REFERENCE_TIME rtStopIn = rtStart + SamplesToTime(in_samples, m_pWaveFormatExInput) / m_dRate;
+		if (bAllZero) {
+			if (m_rtSilentRunStart == INVALID_TIME) {
+				m_rtSilentRunStart = rtStart;
+				m_bSilentRunLogged = false;
+			}
+			m_rtSilentRunLast = rtStopIn;
+			// a run that never ends still has to be reported
+			if (!m_bSilentRunLogged && rtStopIn - m_rtSilentRunStart >= 200 * UNITS && m_nSilentRunLogs < 100) {
+				m_bSilentRunLogged = true;
+				m_nSilentRunLogs++;
+				CString ms;
+				ms.Format(L"audio renderer: decoder output silent for at least 200 ms (from pts %.3f s, %d ch, %d bit)",
+					m_rtSilentRunStart / 1e7, m_pWaveFormatExInput->nChannels, m_pWaveFormatExInput->wBitsPerSample);
+				g_pfnMpcAudioRendererLog(ms);
+			}
+		} else if (m_rtSilentRunStart != INVALID_TIME) {
+			const REFERENCE_TIME rtRun = m_rtSilentRunLast - m_rtSilentRunStart;
+			if (!m_bSilentRunLogged && rtRun >= 50 * UNITS && m_nSilentRunLogs < 100) {
+				m_nSilentRunLogs++;
+				CString ms;
+				ms.Format(L"audio renderer: decoder output silent for %u ms (pts %.3f -> %.3f s, %d ch, %d bit)",
+					(unsigned)(rtRun / 10000), m_rtSilentRunStart / 1e7, m_rtSilentRunLast / 1e7,
+					m_pWaveFormatExInput->nChannels, m_pWaveFormatExInput->wBitsPerSample);
+				g_pfnMpcAudioRendererLog(ms);
+			}
+			m_rtSilentRunStart = INVALID_TIME;
+			m_bSilentRunLogged = false;
+		}
+	}
 
 	const bool bFormatChanged = !m_bIsBitstream && (m_input_params.layout != m_output_params.layout || m_input_params.samplerate != m_output_params.samplerate || m_input_params.sf != m_output_params.sf);
 	if (bFormatChanged) {
@@ -1972,6 +2045,21 @@ again:
 	};
 
 	BOOL bInitNeed = TRUE;
+	// BDMenu D-9 (2026-12-08): remember the output format the running audio client was opened with.
+	// In WASAPI shared mode the output is the device mix format, so an input change such as
+	// DTS-HD MA 5.1 -> LPCM 2.0 (Poor Things: Searchlight logo -> language menu) usually ends up with
+	// exactly the same output. Re-creating the audio client for it costs ~260 ms of silence (renderer
+	// thread paused, device buffer dropped, clock UnSlave/Slave) -- the audible stutter at the end of
+	// the logo. The mixer in Transform() already converts any input to m_output_params, so when the
+	// output does not change, only the input side needs updating.
+	std::unique_ptr<BYTE[]> pPrevOutputBuf;
+	if (m_pRenderClient && m_pWaveFormatExOutput && !m_bIsBitstream) {
+		const size_t size = sizeof(WAVEFORMATEX) + m_pWaveFormatExOutput->cbSize;
+		pPrevOutputBuf.reset(DNew BYTE[size]);
+		memcpy(pPrevOutputBuf.get(), m_pWaveFormatExOutput, size);
+	}
+	const WAVEFORMATEX* pPrevOutput = (const WAVEFORMATEX*)pPrevOutputBuf.get();
+
 	// Compare the existing WAVEFORMATEX with the one provided
 	if (CheckFormatChanged(pWaveFormatEx, &m_pWaveFormatExInput) || !m_pWaveFormatExOutput) {
 
@@ -2093,6 +2181,17 @@ again:
 			if (SysVersion::IsWin10orLater()) {
 				WAVEFORMATEX* pDeviceFormat = nullptr;
 				if (SUCCEEDED(m_pAudioClient->GetMixFormat(&pDeviceFormat)) && pDeviceFormat) {
+					// BDMenu D-9 (2026-12-08): while Blu-ray navigation is playing, pin the output to
+					// the device mix format -- channels included, not just bits/rate. The output used to
+					// be a copy of the input, so a disc clip change (DTS-HD MA 5.1 -> LPCM 2.0) changed
+					// the output too and the audio client was torn down and rebuilt (~260 ms of silence).
+					// The mixer in Transform() already converts input -> output, so a fixed output costs
+					// nothing; it just stops the client from being re-created. Scoped to navigation so
+					// ordinary file playback keeps the old behaviour.
+					if (g_bMpcAudioRendererNavActive && !IsBitstream(pWaveFormatEx)) {
+						CopyWaveFormat(pDeviceFormat, &m_pWaveFormatExOutput);
+					}
+
 					if (m_pWaveFormatExOutput->wBitsPerSample != pDeviceFormat->wBitsPerSample) {
 						m_pWaveFormatExOutput->wBitsPerSample = pDeviceFormat->wBitsPerSample;
 						m_pWaveFormatExOutput->nBlockAlign = m_pWaveFormatExOutput->nChannels * m_pWaveFormatExOutput->wBitsPerSample / 8;
@@ -2139,6 +2238,67 @@ again:
 
 		if (SUCCEEDED(hr)) {
 			DLog(L"CMpcAudioRenderer::CheckAudioClient() - WASAPI client accepted the format");
+			// BDMenu D-9 (2026-12-08, diagnostic B): the first attempt at "keep the audio client across
+			// an input format change" assumed the shared-mode OUTPUT format never changes. The log
+			// disproved it (2 ch -> 6 ch -> 2 ch), so the rule never fired and the stutter remained.
+			// Record the device mix format plus the three sub-conditions here, so the next run settles
+			// with data what the output format actually follows.
+			if (bInitNeed && D9Log()) {
+				WAVEFORMATEX* pMix = nullptr;
+				UINT mixCh = 0, mixBits = 0, mixRate = 0;
+				if (m_pAudioClient && SUCCEEDED(m_pAudioClient->GetMixFormat(&pMix)) && pMix) {
+					mixCh = pMix->nChannels;
+					mixBits = pMix->wBitsPerSample;
+					mixRate = pMix->nSamplesPerSec;
+					CoTaskMemFree(pMix);
+				}
+				CString md;
+				// D-9 follow-up (2026-12-08): print tag / bits / channel mask as well. The earlier line
+				// showed out_changed = 1 even for 2 ch -> 2 ch, which can only come from wFormatTag
+				// (integer vs float) or the mask -- without them the reason stayed a guess.
+				md.Format(L"audio renderer: format change check: nav %d, mix %u ch / %u bit / %u Hz, prev_out %u ch / %u bit / tag %u / mask 0x%x / %u Hz, new_out %u ch / %u bit / tag %u / mask 0x%x / %u Hz, input %u ch, mode %d, exclusive %d, out_changed %d",
+					(int)g_bMpcAudioRendererNavActive,
+					mixCh, mixBits, mixRate,
+					pPrevOutput ? pPrevOutput->nChannels : 0,
+					pPrevOutput ? (unsigned)pPrevOutput->wBitsPerSample : 0,
+					pPrevOutput ? (unsigned)pPrevOutput->wFormatTag : 0,
+					(pPrevOutput && IsWaveFormatExtensible(pPrevOutput)) ? (unsigned)((const WAVEFORMATEXTENSIBLE*)pPrevOutput)->dwChannelMask : 0,
+					pPrevOutput ? (unsigned)pPrevOutput->nSamplesPerSec : 0,
+					m_pWaveFormatExOutput ? m_pWaveFormatExOutput->nChannels : 0,
+					m_pWaveFormatExOutput ? (unsigned)m_pWaveFormatExOutput->wBitsPerSample : 0,
+					m_pWaveFormatExOutput ? (unsigned)m_pWaveFormatExOutput->wFormatTag : 0,
+					(m_pWaveFormatExOutput && IsWaveFormatExtensible(m_pWaveFormatExOutput)) ? (unsigned)((const WAVEFORMATEXTENSIBLE*)m_pWaveFormatExOutput)->dwChannelMask : 0,
+					m_pWaveFormatExOutput ? (unsigned)m_pWaveFormatExOutput->nSamplesPerSec : 0,
+					pWaveFormatEx ? pWaveFormatEx->nChannels : 0,
+					(int)m_DeviceModeCurrent,
+					(int)(pWaveFormatEx ? IsExclusive(pWaveFormatEx) : 0),
+					pPrevOutput && m_pWaveFormatExOutput ? (int)IsFormatChanged(pPrevOutput, m_pWaveFormatExOutput) : -1);
+				g_pfnMpcAudioRendererLog(md);
+			}
+			// BDMenu D-9: same output as the running client -> keep it, only the mixer input changes
+			if (bInitNeed && pPrevOutput && m_pRenderClient
+					&& m_DeviceModeCurrent == MODE_WASAPI_SHARED && !IsExclusive(pWaveFormatEx)
+					&& !IsFormatChanged(pPrevOutput, m_pWaveFormatExOutput)) {
+				bInitNeed = FALSE;
+				// BDMenu D-9 (2026-12-08, measurement): remember when the format change was handled
+				// and where the audio clock stood; RenderWasapiBuffer logs the next real write.
+				m_dwD9KeptTick = ::GetTickCount();
+				m_rtD9KeptClock = m_pSyncClock ? m_pSyncClock->GetPrivateTime() : 0;
+				m_bD9LogFirstSample = true;   // Transform() logs the first sample of the new format
+				if (D9Log()) {
+					CString m;
+					m.Format(L"audio renderer: input format changed to %u ch / %u bit / %u Hz, output unchanged (%u ch / %u bit / %u Hz, shared) -> audio client kept running",
+						pWaveFormatEx->nChannels, pWaveFormatEx->wBitsPerSample, pWaveFormatEx->nSamplesPerSec,
+						m_pWaveFormatExOutput->nChannels, m_pWaveFormatExOutput->wBitsPerSample, m_pWaveFormatExOutput->nSamplesPerSec);
+					g_pfnMpcAudioRendererLog(m);
+				}
+			} else if (bInitNeed && pPrevOutput && D9Log()) {
+				CString m;
+				m.Format(L"audio renderer: input format changed to %u ch / %u bit / %u Hz, output %u ch -> %u ch, mode %d -> audio client re-created",
+					pWaveFormatEx->nChannels, pWaveFormatEx->wBitsPerSample, pWaveFormatEx->nSamplesPerSec,
+					pPrevOutput->nChannels, m_pWaveFormatExOutput->nChannels, (int)m_DeviceModeCurrent);
+				g_pfnMpcAudioRendererLog(m);
+			}
 		} else if (AUDCLNT_E_UNSUPPORTED_FORMAT == hr) {
 			DLog(L"CMpcAudioRenderer::CheckAudioClient() - WASAPI client refused the format");
 			SAFE_DELETE_ARRAY(m_pWaveFormatExOutput);
@@ -3036,8 +3196,44 @@ HRESULT CMpcAudioRenderer::RenderWasapiBuffer()
 		return hr;
 	}
 
+	// BDMenu D-9 (2026-12-08, measurement): first buffer written after the audio client was kept
+	// across an input format change. wallDelta - clockDelta is the time the device output actually
+	// went without new samples, i.e. the audible gap; if the two match, the queue covered it and the
+	// remaining stutter has to come from elsewhere (decoder re-init or the silence fill).
+	if (nAvailableBytes > 0 && m_dwD9KeptTick && D9Log()) {
+		const DWORD nowTick = ::GetTickCount();
+		const REFERENCE_TIME rtNow = m_pSyncClock ? m_pSyncClock->GetPrivateTime() : 0;
+		CString m;
+		m.Format(L"audio renderer: first buffer after kept format change: wall %u ms, clock %+lld ms, next_filtered %.3f s, avail %u bytes",
+			(DWORD)(nowTick - m_dwD9KeptTick),
+			(long long)((rtNow - m_rtD9KeptClock) / 10000 - (long long)(nowTick - m_dwD9KeptTick)),
+			m_rtNextFilteredSampleTime == INVALID_TIME ? -1.0 : m_rtNextFilteredSampleTime / 1e7,
+			nAvailableBytes);
+		g_pfnMpcAudioRendererLog(m);
+		m_dwD9KeptTick = 0;
+	}
+
 	const size_t nWasapiQueueSize = WasapiQueueSize();
 	DWORD dwFlags = 0;
+
+	// BDMenu D-9 (2026-12-09, measurement): how deep the audio queue really is. The reader's "ahead"
+	// value only tracks video (BDNavReader.h: m_rtDelivered = latest video stop time), so a shallow
+	// audio queue would never show up there. Sampled from the render thread, 500 ms apart.
+	if (D9Log() && m_pWaveFormatExOutput && m_pWaveFormatExOutput->nBlockAlign) {
+		const DWORD nowTickQ = ::GetTickCount();
+		if (nowTickQ - m_dwQueueDepthTick >= 500) {
+			m_dwQueueDepthTick = nowTickQ;
+			const UINT32 nQueuedFrames = (UINT32)(nWasapiQueueSize / m_pWaveFormatExOutput->nBlockAlign);
+			const UINT32 nMaxFrames    = (UINT32)(m_nMaxWasapiQueueSize / m_pWaveFormatExOutput->nBlockAlign);
+			CString mq;
+			mq.Format(L"audio renderer: queue depth %u ms (%u bytes, max %u ms), state %d",
+				(unsigned)(SamplesToTime(nQueuedFrames, m_pWaveFormatExOutput) / 10000),
+				(unsigned)nWasapiQueueSize,
+				(unsigned)(SamplesToTime(nMaxFrames, m_pWaveFormatExOutput) / 10000),
+				(int)m_filterState);
+			g_pfnMpcAudioRendererLog(mq);
+		}
+	}
 
 	const BOOL bFlushing = m_FlushEvent.Check();
 	if (!pData || !nWasapiQueueSize || m_filterState != State_Running || bFlushing) {
@@ -3063,8 +3259,38 @@ HRESULT CMpcAudioRenderer::RenderWasapiBuffer()
 			const auto duration = SamplesToTime(numFramesAvailable, m_pWaveFormatExOutput);
 			m_rtNextRenderedSampleTime = m_rtLastReceivedSampleTimeEnd = std::max(m_rtNextRenderedSampleTime, m_pSyncClock->GetPrivateTime() - m_rtStartTime + duration);
 			DLog(L"CMpcAudioRenderer::RenderWasapiBuffer() - internal buffer is empty, render silence  %.2f ms to %I64d", duration / 10000.0f, m_rtNextRenderedSampleTime);
+
+			// BDMenu D-9 (2026-12-09, measurement): the queue ran dry while the graph was running --
+			// the device is being handed silence, so the user hears a gap right here. This is the only
+			// place that can tell an audible gap apart from a slow demuxer.
+			const DWORD nowTickU = ::GetTickCount();
+			if (!m_dwUnderrunStartTick) {
+				m_dwUnderrunStartTick = nowTickU;
+				if (D9Log() && m_nUnderrunLogs < 200 && nowTickU - m_dwUnderrunLogTick >= 200) {
+					m_dwUnderrunLogTick = nowTickU;
+					m_nUnderrunLogs++;
+					CString mu;
+					mu.Format(L"audio renderer: output underrun starts (queue empty, writing %u ms silence, clock %.3f s)",
+						(unsigned)(duration / 10000),
+						m_pSyncClock ? m_pSyncClock->GetPrivateTime() / 1e7 : -1.0);
+					g_pfnMpcAudioRendererLog(mu);
+				}
+			}
 		}
 	} else {
+		// BDMenu D-9 (2026-12-09, measurement): data is flowing again -- close the underrun window and
+		// report how long the device actually went without new samples.
+		if (m_dwUnderrunStartTick) {
+			const DWORD nowTickE = ::GetTickCount();
+			if (D9Log() && m_nUnderrunLogs < 200) {
+				m_nUnderrunLogs++;
+				CString me;
+				me.Format(L"audio renderer: output underrun ended after %u ms (queue back to %Iu bytes)",
+					(unsigned)(nowTickE - m_dwUnderrunStartTick), nWasapiQueueSize);
+				g_pfnMpcAudioRendererLog(me);
+			}
+			m_dwUnderrunStartTick = 0;
+		}
 #if defined(DEBUG_OR_LOG) && DBGLOG_LEVEL > 1
 		DLog(L"CMpcAudioRenderer::RenderWasapiBuffer() - requested: %u[%u], available: %Iu", nAvailableBytes, numFramesAvailable, nWasapiQueueSize);
 #endif
@@ -3098,7 +3324,12 @@ HRESULT CMpcAudioRenderer::RenderWasapiBuffer()
 
 			if (!m_nSampleOffset) {
 				const REFERENCE_TIME rtTimeDelta = m_CurrentPacket->rtStart - m_rtNextRenderedSampleTime;
-				if (std::abs(rtTimeDelta) > 200) {
+				// BDMenu D-10: the first packet of a re-based segment defines the anchor itself --
+				// the gap is pipeline lead, not a discontinuity, and moving the clock for it would
+				// put video ahead of audio.
+				const bool bAdoptAnchor = m_bSegmentRebase;
+				m_bSegmentRebase = false;
+				if (!bAdoptAnchor && std::abs(rtTimeDelta) > 200) {
 					m_pSyncClock->OffsetAudioClock(rtTimeDelta);
 #if defined(DEBUG_OR_LOG) && DBGLOG_LEVEL
 					DLog(L"CMpcAudioRenderer::RenderWasapiBuffer() - Discontinuity detected, we are correcting reference clock by %.2f ms", rtTimeDelta / 10000.0f);
@@ -3189,9 +3420,26 @@ HRESULT CMpcAudioRenderer::EndFlush()
 
 void CMpcAudioRenderer::NewSegment()
 {
-	DLog(L"CMpcAudioRenderer::NewSegment()");
-
-	m_rtNextRenderedSampleTime = 0;
+	// BDMenu D-10 (2026-12-08): an in-disc jump (BDNavResync) flushes and delivers NewSegment while
+	// the graph keeps running and the clock keeps its time base. Zeroing the next sample time made the
+	// first packet look like a discontinuity of "rtStart - 0", so OffsetAudioClock() shifted the whole
+	// clock forward by the current playback time. Because m_audioStart already carries that time, the
+	// clock landed at ~2x; a later Slave() then wiped the accumulated offset and the clock fell back,
+	// which CBaseReferenceClock::GetTime() clamps until real time catches up -- the freeze.
+	// Re-basing on the clock is exactly what the "buffer is empty" path in RenderWasapiBuffer() and the
+	// flush path in Receive() already do, and what the good half of the race produced anyway: adopt
+	// "now" instead of pretending the new segment starts at 0. A real seek stops / unslaves the graph
+	// first, so it keeps the old behaviour.
+	// BDMenu H3 (2026-12-10): scoped to Blu-ray navigation -- ordinary files keep the original reset
+	if (g_bMpcAudioRendererNavActive && m_pSyncClock && m_pSyncClock->IsSlave()) {
+		m_rtNextRenderedSampleTime = std::max<REFERENCE_TIME>(0, m_pSyncClock->GetPrivateTime() - m_rtStartTime);
+		// the first packet of this segment carries a time stamp slightly ahead of "now" (the demuxer's
+		// lead). Adopt it as the anchor instead of correcting the clock by that lead.
+		m_bSegmentRebase = true;
+	} else {
+		m_rtNextRenderedSampleTime = 0;
+		m_bSegmentRebase = false;
+	}
 	m_rtLastReceivedSampleTimeEnd = 0;
 	m_rtEstimateSlavingJitter = 0;
 	m_rtCurrentRenderedTime = 0;

@@ -32,10 +32,16 @@ class CBDNavStream
 	DWORD               m_RequestCmd = 0;
 	ULONGLONG           m_pos = 0;
 	ULONGLONG           m_len = 0;
+	// BDMenu P5 -> P6 prep (2026-12-05, mpv-style shallow read-ahead, first slice): wall-clock time this
+	// read segment started, set in Start(). Stands in for "where normal 1x playback should be" during
+	// the window before the splitter/graph exists and BDNAV_MAXAHEAD below has no delivered-time value
+	// to compare against (see ThreadProc()).
+	DWORD               m_dwSegmentStartTick = 0;
 	CAMEvent            m_EventComplete;
 	volatile ULONGLONG  m_SizeComplete = 0;
 	volatile BOOL       m_bEndOfStream = FALSE;
 	volatile BOOL       m_bSegmentEnd = FALSE;   // format change: no more data for this graph
+	volatile BOOL       m_bAbort = FALSE;        // BDMenu D-8: the splitter is stopping -> leave Read()
 	volatile BOOL       m_bDrainedPosted = FALSE;
 	volatile LONGLONG   m_rtDelivered = -1;      // latest video stop time (read-ahead limit)
 	volatile LONGLONG   m_rtDeliveredMax = -1;   // latest stop time of any stream
@@ -91,6 +97,13 @@ public:
 
 	bool Start();
 	void Clear();
+	// BDMenu D-8: called from the splitter's Stop() before it waits for the demux thread. Makes a
+	// pending Read() return E_FAIL instead of waiting for data that may never come (BD-J still menu).
+	void AbortRead() { m_bAbort = TRUE; m_EventComplete.Set(); }
+	void ClearAbort() { m_bAbort = FALSE; }   // BDMenu H6, see CBDNavReader::Stop()
+	// diagnostics: public accessor for the private GetUnreadSize() below (same value the reader thread
+	// itself throttles on).
+	ULONGLONG GetUnreadSizeNow() { return GetUnreadSize(); }
 
 	// CAsyncStream
 	HRESULT SetPointer(LONGLONG llPos) override;
@@ -133,6 +146,10 @@ public:
 	// compares against GetStreamTimeNow() -- lets a log line show whether delivery is advancing
 	// (buffer still healthy) or stuck (the renderer is actually starved) during a slow-read window.
 	REFERENCE_TIME GetDeliveredVideoNow() { return m_stream.GetDeliveredVideo(); }
+	// diagnostics: bytes of TS data read from the disc but not yet handed to the splitter -- the
+	// pipeline's own slack. Near zero at the same moment frames stop advancing points at "fed too
+	// close to the edge, no margin for a scheduling blip" rather than "the disc itself went slow".
+	ULONGLONG GetUnreadBytesNow() { return m_stream.GetUnreadSizeNow(); }
 
 	DECLARE_IUNKNOWN
 	STDMETHODIMP NonDelegatingQueryInterface(REFIID riid, void** ppv);
@@ -158,6 +175,7 @@ public:
 	STDMETHODIMP_(LONGLONG) GetAvailableBytes() { return m_stream.GetLength(); }
 	STDMETHODIMP SetDetecting(BOOL bDetecting) { m_stream.m_bDetecting = bDetecting; return S_OK; }
 	STDMETHODIMP ShiftStreamTime(REFERENCE_TIME rtDelta);
+	STDMETHODIMP AbortRead() { m_stream.AbortRead(); return S_OK; }
 
 	// graph segment played out: all data read and the stream time passed the last delivered sample
 	bool IsPlayedOut();

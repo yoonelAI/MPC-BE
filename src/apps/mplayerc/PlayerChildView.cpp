@@ -478,6 +478,22 @@ BOOL CChildView::OnEraseBkgnd(CDC* pDC)
 		return TRUE;
 	}
 
+	// BDMenu D-13c (2026-12-12, A Better Tomorrow): a format-change rebuild closes the graph and opens a
+	// new one while the disc session stays open (m_bBDNavKeepSession). For that ~1 s the load state is
+	// CLOSED / LOADING, so the code below drew the MPC-BE logo in the middle of the black view -- the
+	// "small player window" that flashed on the HEVC intro -> H.264 menu change. The window size itself
+	// never changed (bdnav.log: every zoom 1641x1047). A disc player shows black there: so do we.
+	if (m_pMainFrame->m_eMediaLoadState != MLS_LOADED && CBDNavigator::Get().IsOpen()) {
+		pDC->FillSolidRect(r, RGB(0, 0, 0));
+		static DWORD s_dwLogTick = 0;
+		const DWORD now = ::GetTickCount();
+		if (now - s_dwLogTick > 2000) {
+			s_dwLogTick = now;
+			BDNavLog(L"view: logo suppressed while the disc session rebuilds its graph (black)");
+		}
+		return TRUE;
+	}
+
 	COLORREF bkcolor = 0;
 	HRESULT hr = S_FALSE;
 	CComPtr<IWICBitmapSource> pBitmapSource;

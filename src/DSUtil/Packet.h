@@ -42,6 +42,10 @@ public:
 	bool bBDNavMark        = false; // BDMenu: first timed packet after a navigation time marker
 	LONG nBDNavMarkArm     = 0;     // BDMenu: id of that marker
 	LONG nBDNavEpoch       = 0;     // BDMenu: clip (time stamp epoch) the packet was demuxed in
+	// BDMenu P-1 (audio gap fill): a synthetic silent packet inserted by the splitter while the disc
+	// plays a clip that has no audio at all. Its time stamps are already final stream times, so the
+	// demuxer must NOT subtract m_rtStart or re-time it through BDNavTimePacket().
+	bool bBDNavSilence     = false;
 
 	~CPacket();
 
@@ -66,6 +70,11 @@ public:
 	std::unique_ptr<CPacket> Remove();
 	void RemoveSafe(std::unique_ptr<CPacket>& p, size_t& count);
 	void RemoveAll();
+	// BDMenu D-12 follow-up (2026-12-09): the media type of the last queued packet that still carries
+	// one. A media type change travels on a packet (BaseSplitter.cpp: p->pmt = m_mtnew[...], then the
+	// entry is erased from m_mtnew), so clearing the queue before that packet went downstream loses the
+	// change for good. DeliverBeginFlush() reads it here first and re-arms it on the next packet.
+	bool GetLastMediaType(CMediaType& mt);
 	const size_t GetCount();
 	const size_t GetSize();
 	const REFERENCE_TIME GetDuration();

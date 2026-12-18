@@ -182,9 +182,16 @@ static CString GetLogFile()
 		WIN32_FILE_ATTRIBUTE_DATA fad = {};
 		if (::GetFileAttributesExW(logfile, GetFileExInfoStandard, &fad)
 				&& (((ULONGLONG)fad.nFileSizeHigh << 32) | fad.nFileSizeLow) > 5 * 1024 * 1024) {
-			const CString old = BDNavGetDataDir() + L"\\bdnav.old.log";
-			::DeleteFileW(old);
-			::MoveFileW(logfile, old);
+			// 2026-12-07: keep THREE generations, not one. A single old.log was not enough: during the
+			// D-3 investigation the session that mattered had already been rotated out and the only
+			// way to recover it was to notice old.log held the run before it. Diagnosis evidence is
+			// not reproducible, so it must survive at least three runs.
+			//   bdnav.log -> bdnav.old.log -> bdnav.2.log -> bdnav.3.log (dropped)
+			const CString dir = BDNavGetDataDir();
+			::DeleteFileW(dir + L"\\bdnav.3.log");
+			::MoveFileW(dir + L"\\bdnav.2.log", dir + L"\\bdnav.3.log");
+			::MoveFileW(dir + L"\\bdnav.old.log", dir + L"\\bdnav.2.log");
+			::MoveFileW(logfile, dir + L"\\bdnav.old.log");
 		}
 	}
 	return logfile;
@@ -215,12 +222,31 @@ void BDNavLog(const CString& line)
 			fwrite("\xEF\xBB\xBF", 1, 3, f);
 		}
 		CString full;
-		full.Format(L"[%s] %s\r\n", CTime::GetCurrentTime().Format(L"%Y-%m-%d %H:%M:%S").GetString(), line.GetString());
+		// BDMenu diagnostic (2026-12-05, 纵横四海 missing-intro race): second-only resolution was too
+		// coarse to tell apart the navigation thread's title changes from the DirectShow graph build
+		// timeline -- a whole First Play -> intro -> menu sequence can (and did) happen inside one
+		// second. Add milliseconds so any future "which happened first" question has an answer without
+		// needing new instrumentation for it.
+		SYSTEMTIME st;
+		::GetLocalTime(&st);
+		full.Format(L"[%s.%03u] %s\r\n", CTime::GetCurrentTime().Format(L"%Y-%m-%d %H:%M:%S").GetString(),
+			(unsigned)st.wMilliseconds, line.GetString());
 		const CStringA u8 = BDNavWToUTF8(full);
 		fwrite(u8.GetString(), 1, u8.GetLength(), f);
 		fclose(f);
 	}
 }
+
+// BDMenu D-9 (2026-12-08): the internal MPC Audio Renderer reports its audio-client decisions
+// (kept running vs re-created on an input format change) through this sink into bdnav.log.
+extern void (*g_pfnMpcAudioRendererLog)(LPCWSTR line);
+static void BDNavRendererLogSink(LPCWSTR line)
+{
+	BDNavLog(CString(line));
+}
+static const struct BDNavRendererLogInit {
+	BDNavRendererLogInit() { g_pfnMpcAudioRendererLog = BDNavRendererLogSink; }
+} s_BDNavRendererLogInit;
 
 CString BDNavProbe(const CString& path)
 {

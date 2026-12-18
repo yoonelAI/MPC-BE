@@ -20,6 +20,7 @@
  */
 
 #include "stdafx.h"
+#include <basestruct.h>
 #include <wmcodecdsp.h>
 #include <moreuuids.h>
 #include "MpegSplitterFile.h"
@@ -436,6 +437,12 @@ HRESULT CMpegSplitterFile::Init(IAsyncReader* pAsyncReader)
 				}
 				m_streams[stream_type::subpic].emplace_back(s);
 			}
+		}
+
+		// BDMenu: give this Blu-ray clip a silent placeholder audio pin if it has none (see
+		// AddPlaceholderAudioStream()); scoped to BD so it never touches plain DVD/TS/PS playback
+		if (m_bIsBD && m_streams[stream_type::audio].empty() && !m_streams[stream_type::video].empty()) {
+			AddPlaceholderAudioStream();
 		}
 	}
 
@@ -1828,6 +1835,59 @@ void CMpegSplitterFile::AddHdmvPGStream(const WORD pid, LPCSTR language_code)
 	if (!m_streams[stream_type::subpic].Find(s) && Read(h, &s.mt, language_code)) {
 		m_streams[stream_type::subpic].Insert(s);
 	}
+}
+
+void CMpegSplitterFile::AddPlaceholderAudioStream()
+{
+	// BDMenu: a BD navigation clip with no real audio (e.g. a BD-J intro before the first clip
+	// that has audio) gets a silent placeholder audio pin instead of none at all. The pin is never
+	// fed any data (the player does not depend on the audio renderer for its clock, see HANDOVER),
+	// it only exists so the graph always has an audio pin to switch in-band once a clip with real
+	// audio follows (CMpegSplitterFilter::BDNavClipChange), instead of rebuilding the whole graph
+	// (CBDNavigator::CheckFormatChange). Hidden from the audio track menu (see Count/Info/Enable).
+	//
+	// The media subtype MUST be a format MPC Audio Decoder (MpaDecFilter) actually declares as an
+	// INPUT type (see sudPinTypesIn in MpaDecFilter.cpp) -- plain MEDIASUBTYPE_PCM is only its OUTPUT
+	// type, so a placeholder built with it connects straight to the audio renderer with no decoder in
+	// between. The first real switch to a genuinely compressed/packaged format (e.g. HDMV LPCM, AC3,
+	// DTS-HD MA) then fails QueryAccept against the renderer and falls back to a full graph rebuild --
+	// confirmed in bdnav.log on 倩女幽魂 UHD: "the audio decoder does not accept Audio - English, HDMV
+	// LPCM ...". Using MEDIASUBTYPE_HDMV_LPCM_AUDIO here (one of MpaDecFilter's declared input types)
+	// forces the decoder into the graph from the very first clip, so every later in-band switch --
+	// placeholder -> any real BD audio codec -- goes through the decoder's already-proven internal
+	// format-switching path (the same one AC3 <-> DTS-HD MA switches use elsewhere).
+	if (m_streams[stream_type::audio].Find(NO_AUDIO_PID)) {
+		return; // already present (e.g. re-applied across consecutive silent clips)
+	}
+
+	stream s;
+	s.pid          = NO_AUDIO_PID;
+	s.pesid        = 0xbd;
+	s.bPlaceholder = true;
+
+	s.mt.majortype  = MEDIATYPE_Audio;
+	s.mt.subtype    = MEDIASUBTYPE_HDMV_LPCM_AUDIO;
+	s.mt.formattype = FORMAT_WaveFormatEx;
+
+	WAVEFORMATEX_HDMV_LPCM* wfe = (WAVEFORMATEX_HDMV_LPCM*)s.mt.AllocFormatBuffer(sizeof(WAVEFORMATEX_HDMV_LPCM));
+	memset(wfe, 0, sizeof(WAVEFORMATEX_HDMV_LPCM));
+	wfe->wFormatTag      = WAVE_FORMAT_PCM;
+	wfe->nChannels       = 2;
+	wfe->nSamplesPerSec  = 48000;
+	// EXPERIMENT E1 (2026-12-06) is CLOSED and reverted to 16 bit. Aligning the placeholder's media
+	// type with the real audio (HDMV LPCM 48 kHz 2.0 24 bit) was tried to see whether the ~1031 ms
+	// blocked delivery at the intro->menu boundary was the FORMAT SWITCH or the COLD START. Result:
+	// blocked time went 1031 -> 969 ms and the frame freeze stayed at 0.84 s, i.e. no effect -- it is
+	// the cold start. D-3 was later fixed by switching the audio renderer (MPC Audio Renderer instead
+	// of system DirectSound), so nothing here needs to change. Do not re-run this experiment.
+	wfe->wBitsPerSample  = 16;
+	wfe->nBlockAlign     = wfe->nChannels * wfe->wBitsPerSample / 8;
+	wfe->nAvgBytesPerSec = wfe->nSamplesPerSec * wfe->nBlockAlign;
+	wfe->channel_conf    = 3; // s_scmap_hdmv[3] = stereo (FL, FR) -- see AudioDecoders.h
+	wfe->cbSize          = sizeof(WAVEFORMATEX_HDMV_LPCM) - sizeof(WAVEFORMATEX);
+
+	s.mts.push_back(s.mt);
+	m_streams[stream_type::audio].Insert(s);
 }
 
 CMpegSplitterFile::CStreamList* CMpegSplitterFile::GetMasterStream()

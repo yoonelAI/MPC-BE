@@ -36,6 +36,11 @@ public:
 	const CString& GetDiscRoot() const   { return m_strRoot; }
 	const CString& GetLabel() const      { return m_strLabel; }
 	void NotifyHandled() { m_bNotifyPending = false; }
+	// BDMenu diagnostic (2026-12-05, 纵横四海 missing-intro race): a snapshot of where the
+	// navigation thread currently is, for logging alongside DirectShow graph build milestones
+	// (which live in MainFrm.cpp, outside this class) to see how far ahead nav got while the
+	// graph was still being built.
+	CString DescribeNavPosition();
 
 	struct Marker {
 		uint64_t title90k;   // position in the title (playlist), 90 kHz
@@ -60,6 +65,15 @@ public:
 
 	// seek bar (main thread)
 	REFERENCE_TIME GetStreamTime();
+	// pts to pass into the input/menu-call functions below (bdnav_user_input/bdnav_mouse_select/
+	// bdnav_menu_call), instead of -1 ("unknown"). -1 was found (2026-12-05) to be the direct cause of
+	// every BD_OVERLAY_FLUSH / BD_ARGB_OVERLAY_FLUSH this triggers coming back with pts = -1: we were
+	// the ones telling libbluray "I don't know what time it is" on every single call, not a library
+	// limitation. bdnav_tell_time() is the library's own read of its current position (same value the
+	// seek bar already trusts), guaranteed to be valid for it to accept, unlike bd_set_scr() with a
+	// DirectShow-clock-derived value (confirmed rejected -- different coordinate base, "timestamp
+	// before clip start" on every call).
+	int64_t NowPts() { return m_nav ? (int64_t)CBDNavLib::Get().bdnav_tell_time(m_nav) : -1; }
 	bool GetTitlePos(REFERENCE_TIME& pos, REFERENCE_TIME& dur);
 	bool SeekTitle(REFERENCE_TIME pos);
 
@@ -102,6 +116,12 @@ public:
 	// frames -- a real, visible freeze). 0 when no reader is attached yet.
 	// (defined in the .cpp, like GetStreamTime(), because this header only forward-declares CBDNavReader)
 	REFERENCE_TIME GetDeliveredVideoTime();
+	// diagnostics counterpart of GetDeliveredVideoTime(): unread bytes still sitting in the reader's
+	// own buffer right now (0 if no reader / unknown).
+	ULONGLONG GetUnreadBytes();
+	// which playlist's data is actually on screen right now (the anchor in effect at the current
+	// stream time), as opposed to m_playlist (the one the reader has reached, which runs ahead of
+	// playback) -- -1 if not known yet (no anchor reached). m_csAnchor.
 	// set by CChildView::OnPaint (via CMainFrame): whether the current BD-J loading-cover cycle has
 	// already painted at least one real (non-cover) frame. Used instead of GetStreamTime() > 0 to
 	// gate "hold the menu back until its data plays" for the very first menu that can appear while
@@ -123,6 +143,11 @@ public:
 	// BD-J menus appear when the disc READS their position (ahead of playback): the overlay is held
 	// back until the video reaches that point. Main thread: true when a held-back menu may be shown now.
 	bool PollShowGate();
+	// read-only, no side effect: true while a menu is being held back (PollShowGate() has not opened
+	// the gate yet). Callers that would otherwise show the menu unconditionally (any other notification
+	// arriving while the gate is engaged) must skip doing so and let the periodic PollShowGate() poll
+	// release it at the right time instead.
+	bool IsMenuHoldPending() { CAutoLock lock(&m_csPlane); return m_bShowGate; }
 	// arrows / ENTER go to the disc (remote control) although no menu is shown: BD-J intros, warnings
 	bool WantsRemoteKeys();
 	// a user seek is waiting for the reader thread: read without the read-ahead limits until it is processed
@@ -198,6 +223,15 @@ private:
 	// show gate (under m_csPlane)
 	bool       m_bShowGate = false;
 	DWORD      m_dwGateTick = 0;
+	// how long the emergency fallback (below) is allowed to wait before giving up on the normal
+	// "picture reached the data" release and showing the menu anyway. Fixed at a few seconds this
+	// used to fire LONG before a silent intro clip (tens of seconds of real playback behind where the
+	// disc has already read to) had actually finished playing -- showing the menu stapled onto the
+	// still-playing intro instead of onto the clip it belongs to. Scaled from how far the data was
+	// ahead of the picture at the moment the gate was armed, so a short wait (normal BD-J/HDMV
+	// read-ahead) still times out quickly if the picture genuinely never catches up (a real stall),
+	// while a long one (silent intro with no audio clock yet) is given the realtime it actually needs.
+	DWORD      m_dwGateTimeoutMs = 4000;
 	REFERENCE_TIME m_rtShowAt = -1;
 	std::atomic<bool> m_bShowMarkerReq{ false };
 	bool       ShowGateOpen();                // m_csPlane held
@@ -215,6 +249,11 @@ private:
 	int        m_popupAvail = 0;
 	bool       m_bMenuSeen = false;
 	bool       m_bAutoMenuDone = false;
+	// BDMenu (2026-12-06): the auto menu used to wait a flat 2.5 s, which KARA showed as a 2.6 s
+	// delay before its pop-up (measured: TITLE 1 at 40.272 -> auto menu at 42.897, menu plane 13 ms
+	// later, so the delay was pure timer). Fire early now and retry once if the disc ignores it.
+	DWORD      m_dwAutoMenuTick = 0;
+	bool       m_bAutoMenuRetry = false;
 	int        m_lastMouseX = -1, m_lastMouseY = -1;
 	// diagnostics: periodic status while the cursor sits still on an HDMV menu button with no click
 	// (investigating "hovered for minutes, nothing happened" reports) -- logging only, no behavior change
@@ -306,6 +345,14 @@ private:
 	uint32_t       m_seekSeq = 0;
 	REFERENCE_TIME m_seekPos = 0;
 	DWORD          m_seekTick = 0;
+	// BDMenu D-11 (2026-12-08): the seek bar of a BD-J title is hidden while the disc's overlay is up
+	// (BD-J menu screens). A feature whose bar has already been on screen -- for 30 s, or the user moved
+	// through it with the bar -- keeps the bar when the disc draws its own OSD over it (Poor Things shows
+	// a timeline for ~5 s after every jump). All under m_csAnchor.
+	int            m_barPlaylist = -1;      // playlist whose bar is / was last on screen
+	DWORD          m_dwBarSince = 0;        // start of the current uninterrupted showing (0 = hidden)
+	bool           m_bBarEstablished = false;
+	bool           m_bBarOverOsd = false;   // diagnostics: log once per OSD appearance
 	CCritSec   m_csAnchor;
 	std::deque<Anchor> m_anchors;
 

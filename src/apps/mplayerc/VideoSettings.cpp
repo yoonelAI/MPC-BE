@@ -71,7 +71,7 @@
 
 void CRenderersSettings::SetDefault()
 {
-	HRESULT hr = CheckFilterCLSID(CLSID_MPCVR);
+	HRESULT hr = CheckMPCVRAvailable();   // BDMenu: bundled copy counts (portable)
 	if (S_OK == hr) {
 		iVideoRenderer = VIDRNDT_MPCVR;
 	} else {

@@ -164,6 +164,29 @@ HRESULT CBaseSplitterOutputPin::DeliverBeginFlush()
 	m_fFlushed = false;
 	m_fFlushing = true;
 	m_hrDeliver = S_FALSE;
+
+	// BDMenu D-12 follow-up (2026-12-09): a pending media type change rides on the first packet of the
+	// new track and has already been removed from m_mtnew by the time it is queued (BaseSplitter.cpp:
+	// p->pmt = CreateMediaType(&m_mtnew[...]); m_mtnew.erase(it)). If the queue is cleared before that
+	// packet is delivered, the change is gone: the parser pin then re-arms the first packet after the
+	// flush with its OLD m_mt (BaseSplitterParserOutputPin.cpp "if (!p2->pmt && m_bFlushed)"), the
+	// decoder keeps the old codec and decodes the new track with it, SendData() fails and nothing comes
+	// out (MpaDecFilter.cpp "in-band media type change" is never reached). Keep the type and re-arm it.
+	{
+		CMediaType mt;
+		if (m_queue.GetLastMediaType(mt)) {
+			CAutoLock lockMt(&m_csMtLost);
+			m_mtLostInFlush = mt;
+			m_bMtLostInFlush = true;
+			if (m_pSplitter) {
+				CString m;
+				m.Format(L"splitter: flush dropped a pending media type change on track %u -> re-armed",
+					m_pSplitter->GetOutputTrackNum(this));
+				m_pSplitter->OnBDNavLog(m);
+			}
+		}
+	}
+
 	m_queue.RemoveAll();
 	HRESULT hr = IsConnected() ? GetConnected()->BeginFlush() : S_OK;
 	if (S_OK != hr) {
@@ -247,7 +270,27 @@ HRESULT CBaseSplitterOutputPin::QueuePacket(std::unique_ptr<CPacket> p)
 	}
 
 	if (S_OK == m_hrDeliver) {
+		// BDMenu D-12 follow-up (2026-12-09): re-arm the media type change a flush threw away (see
+		// DeliverBeginFlush()). This has to stay inside the m_hrDeliver check: consuming the flag for a
+		// packet that is then dropped would lose the change a second time, and after that no packet is
+		// left that could carry it.
+		{
+			CAutoLock lockMt(&m_csMtLost);
+			if (m_bMtLostInFlush) {
+				if (!p->pmt) {
+					p->pmt = CreateMediaType(&m_mtLostInFlush);
+				}
+				m_bMtLostInFlush = false;
+			}
+		}
 		m_queue.Add(p);
+	} else if (p && p->pmt) {
+		// BDMenu H5 (2026-12-10): a packet refused between BeginFlush and EndFlush (m_hrDeliver = S_FALSE)
+		// can carry a media type change already taken out of m_mtnew -- the same loss as a queued one
+		// cleared by DeliverBeginFlush(), just in the window after it. Keep it for the next packet.
+		CAutoLock lockMt(&m_csMtLost);
+		m_mtLostInFlush = *p->pmt;
+		m_bMtLostInFlush = true;
 	}
 
 	return m_hrDeliver;
@@ -454,10 +497,30 @@ HRESULT CBaseSplitterOutputPin::DeliverPacket(std::unique_ptr<CPacket> p)
 		}
 	}
 
+	// BDMenu diagnostic: GetDeliveryBuffer() blocks when the downstream allocator has no free sample
+	// left -- i.e. the decoder/renderer hasn't caught up with data queued earlier. A long wait here,
+	// right after a burst of reading (e.g. a clip-change format probe that is allowed to run ahead of
+	// the read-ahead throttle), is what would make the picture appear to freeze while this pin's own
+	// delivery keeps the "delivered" time stamp pinned at the last sample it managed to start handing
+	// downstream before blocking.
+	const DWORD dwGDBStart = m_pSplitter->m_bBDNavTiming ? ::GetTickCount() : 0;
+
 	do {
 		CComPtr<IMediaSample> pSample;
 		if (S_OK != (hr = GetDeliveryBuffer(&pSample, nullptr, nullptr, 0))) {
 			break;
+		}
+
+		if (dwGDBStart) {
+			const DWORD dwWait = ::GetTickCount() - dwGDBStart;
+			if (dwWait > 150) {
+				CString m;
+				m.Format(L"splitter: GetDeliveryBuffer() on track %u (%s) blocked for %u ms (packet time %.3f s, delivered video so far %.3f s)",
+					p->TrackNumber, m_mt.majortype == MEDIATYPE_Video ? L"video" : m_mt.majortype == MEDIATYPE_Audio ? L"audio" : L"other",
+					dwWait, p->rtStart == INVALID_TIME ? -1.0 : p->rtStart / 1e7,
+					m_pSplitter->m_rtBDNavLastVideo == INVALID_TIME ? -1.0 : m_pSplitter->m_rtBDNavLastVideo / 1e7);
+				m_pSplitter->OnBDNavLog(m);
+			}
 		}
 
 		if (nBytes > pSample->GetSize()) {

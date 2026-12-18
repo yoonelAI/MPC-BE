@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define BDNAV_API_VERSION 7
+#define BDNAV_API_VERSION 8
 
 #ifdef BDNAV_BUILD
 #define BDNAV_EXPORT __declspec(dllexport)
@@ -144,6 +144,13 @@ typedef struct {
 	   Pixels outside it are unchanged since the last lock. */
 	int             dx0, dy0, dx1, dy1;
 	int             argb_source;  /* v6: 1 = BD-J (ARGB overlay), 0 = HDMV (palette overlay) */
+	/* v8: title time (90 kHz, same timebase as bdnav_tell_time()/bdnav_seek_time()) this content was
+	   flushed at -- i.e. the exact point on the disc's own authored timeline this plane's current
+	   content belongs to (BD_OVERLAY_FLUSH / BD_ARGB_OVERLAY_FLUSH pts, "on video grid" = title time).
+	   This is the disc's own answer to "when should this be shown", not an estimate derived from read
+	   position or read-ahead distance. 0 is a legitimate value (very start of the title); no flush yet
+	   also reads 0 (same as an untouched plane), so check `visible` too if that distinction matters. */
+	int64_t         pts90k;
 } BDNAV_PLANE;
 
 /* v6: configuration for bdnav_open_ex(). All strings UTF-8, NULL / "" = not used. */

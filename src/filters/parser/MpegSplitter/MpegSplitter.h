@@ -61,6 +61,19 @@ class __declspec(uuid("DC257063-045F-4BE2-BD5B-E12279C464F0"))
 
 	std::map<DWORD, std::unique_ptr<CPacket>> pPackets;
 
+	// BDMenu D-9 (2026-12-08, measurement): the last three audio packets actually handed downstream.
+	// A clip change reports them so we can tell whether the old clip's final audio frame was complete
+	// (the hole between the two clips measures ~41 ms, about one DTS frame) or was cut short.
+	struct D9PktInfo {
+		REFERENCE_TIME rtStart = INVALID_TIME;
+		REFERENCE_TIME rtStop = INVALID_TIME;
+		UINT size = 0;
+		BOOL sync = FALSE;
+	};
+	D9PktInfo m_d9Ring[3];
+	int m_d9RingCount = 0;
+	std::map<DWORD, bool> m_d9AudioPid;   // cache: is this track an audio pin
+
 	bool m_bIsBD;
 	WORD m_tlxCurrentPage = 0;
 
@@ -93,6 +106,10 @@ class __declspec(uuid("DC257063-045F-4BE2-BD5B-E12279C464F0"))
 	void OnBDNavDelivered(REFERENCE_TIME rtVideo, REFERENCE_TIME rtMax) override { if (m_pBDNavSource) m_pBDNavSource->SetDeliveredTime(rtVideo, rtMax); }
 	void OnBDNavLog(LPCWSTR line) override { if (m_pBDNavSource) m_pBDNavSource->Log(line); }
 	void OnBDNavTimeShift(REFERENCE_TIME rtDelta) override { if (m_pBDNavSource) m_pBDNavSource->ShiftStreamTime(rtDelta); }
+	// BDMenu D-8: called by CBaseSplitterFilter::Stop() right before it waits for the demux thread.
+	// The navigation's Read() blocks until data arrives; a BD-J still menu never delivers more, so
+	// the demux thread would never answer CMD_EXIT and the player would hang on close.
+	void OnStopping() override { if (m_pBDNavSource) m_pBDNavSource->AbortRead(); }
 	LONGLONG OnBDNavAvailableBytes() override { return m_pBDNavSource ? m_pBDNavSource->GetAvailableBytes() : -1; }
 	int  m_nBDNavLoops = 0;
 	// clip changes inside the graph (other audio codec / streams): applied at the clip's first byte
@@ -103,6 +120,66 @@ class __declspec(uuid("DC257063-045F-4BE2-BD5B-E12279C464F0"))
 	CString  m_strBDNavClip;
 	std::recursive_mutex m_mtxBDNavStreams;   // stream lists: demux thread (clip change) vs IAMStreamSelect
 	HRESULT  BDNavClipChange(const CString& clipInfo);
+
+	// BDMenu D-12 (2026-12-09): seamless live audio track switch. The audio tracks of a Blu-ray clip are
+	// multiplexed with different lead: at the same byte position the PTS of track 0x1101 (Poor Things)
+	// runs ~0.27 s ahead of 0x1100 (measured over 68 / 7 jumps: video-audio 0.80 s vs 0.53 s). Renaming
+	// the pin at a byte position therefore cut the old track 0.27 s before the new one began -> the
+	// renderer padded 320 ms of silence on every manual track change. Now the switch is deferred and
+	// made at a time stamp: the new track is parsed and queued while the old one keeps playing until it
+	// reaches the new track's first packet (or, if the new track lags, the old one stops and the new one
+	// skips forward to it). Demux thread applies it; Enable() only requests it.
+	struct BDNavAudioSwitch {
+		DWORD from = 0;
+		DWORD to   = 0;
+		std::vector<CMediaType> mts;
+		DWORD tick = 0;                               // request (wall clock)
+		int   mode = 0;                               // 0 wait for new, 1 old runs up to new, 2 old stopped, new skips to old
+		LONG  epoch = -1;                             // clip the raw time stamps belong to
+		REFERENCE_TIME rtOldLast  = INVALID_TIME;     // raw start of the last old-track packet delivered
+		REFERENCE_TIME rtNewFirst = INVALID_TIME;     // raw start of the first new-track packet seen
+		REFERENCE_TIME rtSwitch   = INVALID_TIME;     // raw switch time
+		int   nOldAfter   = 0;                        // old-track packets delivered after the new one appeared
+		int   nNewSkipped = 0;                        // new-track packets dropped (before the switch time)
+		std::deque<std::unique_ptr<CPacket>> queue;   // new-track packets waiting for the switch
+		LPCWSTR reason = nullptr;                     // why the switch was decided (log text)
+	};
+	CCritSec m_csBDNavSwitch;                         // m_pBDNavSwitch: Enable() (UI) vs demux thread
+	std::unique_ptr<BDNavAudioSwitch> m_pBDNavSwitch;
+	// BDMenu D-12 fix (2026-12-09): a switch that is decided but not yet executed. It must NOT be
+	// applied from inside DeliverPacket(): HandleMPEGPacket() holds a reference to pPackets[TrackNumber]
+	// across that call and BDNavApplyAudioSwitch() erases pPackets[s->from] -- when the triggering
+	// packet belongs to the old track (the "old track reached the new one" case) that reference is the
+	// entry being freed, and the following p.reset(DNew CPacket()) writes into released memory
+	// (confirmed with full page heap: c0000005 at HandleMPEGPacket+0xa1, mov r12,[rdi]).
+	std::unique_ptr<BDNavAudioSwitch> m_pBDNavSwitchReady;   // decided, waiting for the demux loop
+	volatile DWORD m_dwBDNavSwitchTo = DWORD_MAX;     // lock-free hint for the demux loop / Info()
+	void BDNavRequestAudioSwitch(DWORD from, DWORD to, const std::vector<CMediaType>& mts);
+	bool BDNavAudioSwitchPacket(std::unique_ptr<CPacket>& p);   // true = packet consumed
+	void BDNavApplyAudioSwitch(std::unique_ptr<BDNavAudioSwitch> s, LPCWSTR reason, bool bDeliverQueue);
+	void BDNavApplyReadyAudioSwitch();                // demux loop only: no pPackets reference alive
+	void BDNavCommitPendingAudioSwitch(LPCWSTR reason, bool bDeliverQueue);
+
+	// BDMenu P-1 (audio gap fill, 2026-12-06): a clip with no audio at all (e.g. the 15.6 s silent
+	// intro of Once a Thief) leaves the audio track with a hole in its time line. The audio renderer
+	// then sees a sample that is far ahead of its clock and jumps the reference clock forward by the
+	// hole's length -- the whole intro is re-timed as "late" and played at ~7x speed ("flashes by").
+	// Confirmed with logs: stream time 1.367 s -> 17.053 s within 84 ms, audio gap 15.633 s.
+	// Fix: while the demuxer is inside such a clip, keep the audio pin fed with silence whose time
+	// stamps continue right where the audio track stopped, so its clock advances normally and the
+	// next real sample is contiguous instead of a 15.6 s jump.
+	bool           m_bBDNavSilenceFill   = false;   // currently filling
+	DWORD          m_dwBDNavSilencePid   = 0;       // audio pin being fed
+	DWORD          m_dwBDNavGapTick      = 0;       // wall clock when the audio/video clip gap was first seen
+	REFERENCE_TIME m_rtBDNavSilenceNext  = INVALID_TIME; // stream time of the next silence packet
+	REFERENCE_TIME m_rtBDNavSilenceFrom  = INVALID_TIME; // where this activation started (for the F1 log)
+	bool           m_bBDNavFillLimitLogged = false;      // one "silence fill bound" line per activation
+	CMediaType     m_mtBDNavAudioOrig;              // audio media type before the fill (restored on exit)
+	bool           m_bBDNavAudioOrigValid = false;
+	int            m_nBDNavSilenceLogs     = 0;
+	void BDNavFillAudioSilence();
+	void BDNavStopAudioSilence(bool bRestoreType, REFERENCE_TIME rtReal = INVALID_TIME);
+	void OnBDNavAudioPacket(DWORD pid, REFERENCE_TIME rt) override;
 
 	HRESULT CreateOutputs(IAsyncReader* pAsyncReader);
 	void	ReadClipInfo(LPCOLESTR pszFileName);

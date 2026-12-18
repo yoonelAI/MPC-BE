@@ -2685,6 +2685,54 @@ void CMainFrame::OnTimer(UINT_PTR nIDEvent)
 								BDNavUpdateMenu(false);   // held-back BD-J menu: the video reached it
 							}
 							BDNavPollStreams();
+
+							// BDMenu diagnostic (倩女幽魂 freeze after a soft clip switch): once the reader is holding
+							// data back (data already delivered is running noticeably ahead of the playback clock),
+							// sample the renderer's own frame-drawn counter every ~500 ms. This is independent of all
+							// our own PTS/throttle bookkeeping -- it answers directly whether the picture is actually
+							// changing on screen or stuck, which the splitter/reader-side logs cannot show by themselves.
+							{
+								auto& navStall = CBDNavigator::Get();
+								const REFERENCE_TIME rtAhead = navStall.GetDeliveredVideoTime() - navStall.GetStreamTime();
+								const DWORD nowStall = ::GetTickCount();
+								if (rtAhead > 10000000 && m_pQP) {   // > 1 s ahead: the same kind of backlog the reader throttles on
+									if (!m_dwBDNavStallLogTick) {
+										m_dwBDNavStallLogTick = nowStall;
+										m_nBDNavStallDrawnLast = -1;
+										// 2026-12-06 (user-approved): 100 ms cadence for the menu-entry freeze
+										// investigation. At 500 ms the whole freeze fitted between two samples and
+										// only showed up as a single "+0", which cannot be aligned with the
+										// splitter-side delivery logs.
+										// 2026-12-07: the D-3 freeze is solved, so the 100 ms cadence is no
+										// longer worth its cost -- ten disc runs produced 32742 log lines and
+										// pushed bdnav.log past the 5 MB rotation threshold, losing the session
+										// under investigation. 500 ms is enough to catch a freeze that lasts a
+										// second, and 600 samples now cover 5 minutes instead of 60 s.
+										m_nBDNavStallTraceBudget = 600;
+									}
+									if (nowStall - m_dwBDNavStallLogTick >= 500 && m_nBDNavStallTraceBudget > 0) {
+										m_dwBDNavStallLogTick = nowStall;
+										m_nBDNavStallTraceBudget--;
+										int drawn = -1;
+										m_pQP->get_FramesDrawn(&drawn);
+										CString strDelta;
+										if (m_nBDNavStallDrawnLast < 0) {
+											strDelta = L"first sample";
+										} else if (drawn > m_nBDNavStallDrawnLast) {
+											strDelta.Format(L"+%d", drawn - m_nBDNavStallDrawnLast);
+										} else {
+											strDelta = L"+0 -- NOT ADVANCING";
+										}
+										CString m;
+										m.Format(L"stall check: ahead %.3f s, frames drawn %d (%s since last check), unread %.2f MB",
+											rtAhead / 1e7, drawn, strDelta.GetString(), navStall.GetUnreadBytes() / 1048576.0);
+										BDNavLog(m);
+										m_nBDNavStallDrawnLast = drawn;
+									}
+								} else {
+									m_dwBDNavStallLogTick = 0;
+								}
+							}
 						}
 
 						if (m_abRepeatPositionBEnabled && rtNow >= m_abRepeatPositionB) {
@@ -4732,7 +4780,11 @@ void CMainFrame::OnFilePostOpenMedia(std::unique_ptr<OpenMediaData>& pOMD)
 	ASSERT(m_eMediaLoadState == MLS_LOADING);
 	StopBDJLoadingAnim();
 	if (m_bBDNavActive) {
-		BDNavLog(L"player: MLS_LOADED (graph built, about to run / present the first frame)");
+		// BDMenu diagnostic (2026-12-05, 纵横四海 missing-intro race): paired with the "graph open
+		// requested" snapshot above -- compare the two nav positions and their millisecond timestamps
+		// to see exactly how far nav ran ahead while this graph was being built.
+		BDNavLog(L"player: MLS_LOADED (graph built, about to run / present the first frame), nav now at "
+			+ CBDNavigator::Get().DescribeNavPosition());
 	}
 	SetLoadState(MLS_LOADED);
 
@@ -11962,11 +12014,24 @@ void CMainFrame::HideVideoWindow(bool fHide)
 
 void CMainFrame::ZoomVideoWindow(bool snap, double scale)
 {
-	if (m_eMediaLoadState != MLS_LOADED || IsD3DFullScreenMode()) {
+	// BDMenu D-13 (2026-12-13): m_bBDNavPreZoom = size the window for a Blu-ray before any graph exists
+	const bool bPreZoom = m_bBDNavPreZoom;
+	if ((m_eMediaLoadState != MLS_LOADED && !bPreZoom) || IsD3DFullScreenMode()) {
 		return;
 	}
 
 	const CAppSettings& s = AfxGetAppSettings();
+
+	// BDMenu D-13b (2026-12-12, A Better Tomorrow): a Blu-ray always has video. Right after a graph is
+	// built (first open or a format-change rebuild) the renderer may not know the picture size yet, so
+	// m_bAudioOnly is still set and the zoom below would size the window to the LOGO (DEFCLIENTW x
+	// DEFCLIENTH) -- the small window that flashed on the HEVC intro -> H.264 menu rebuild, until
+	// EC_VIDEO_SIZE_CHANGED zoomed it back. Keep the window as it is; that event does the real zoom.
+	if (m_bBDNavActive && m_bAudioOnly && !bPreZoom) {
+		BDNavLog(L"window: zoom skipped (video size not known yet, window kept)");
+		MoveVideoWindow();
+		return;
+	}
 
 	if (m_bFullScreen) {
 		OnViewFullscreen();
@@ -11979,8 +12044,9 @@ void CMainFrame::ZoomVideoWindow(bool snap, double scale)
 		CRect r;
 		GetWindowRect(r);
 
-		CSize videoSize = GetVideoSize();
-		if (m_bAudioOnly) {
+		// D-13: every Blu-ray picture is 16:9 (1920x1080 / 3840x2160 both zoom to the same window)
+		CSize videoSize = bPreZoom ? CSize(1920, 1080) : GetVideoSize();
+		if (m_bAudioOnly && !bPreZoom) {
 			scale = 1.0;
 			videoSize = m_wndView.GetLogoSize();
 			videoSize.cx = std::max(videoSize.cx, (LONG)DEFCLIENTW);
@@ -12084,6 +12150,13 @@ void CMainFrame::ZoomVideoWindow(bool snap, double scale)
 		}
 		if (r.top < workRect.top) {
 			r.OffsetRect(0, workRect.top - r.top);
+		}
+
+		if (m_bBDNavActive) {
+			// D-13b: one line per zoom so a window size change during navigation can be matched to its cause
+			CString m;
+			m.Format(L"window: zoom to %dx%d (video %ldx%ld, scale %.2f)", r.Width(), r.Height(), videoSize.cx, videoSize.cy, scale);
+			BDNavLog(m);
 		}
 
 		WINDOWPLACEMENT wp = {};
@@ -18157,6 +18230,15 @@ void CMainFrame::OpenMedia(std::unique_ptr<OpenMediaData> pOMD)
 
 	SetLoadState(MLS_LOADING);
 
+	// BDMenu diagnostic (2026-12-05, 纵横四海 missing-intro race): the navigation thread can run far
+	// ahead of the DirectShow graph it is building for -- on a first disc open, nav.Open() already
+	// started reading before this point is ever reached. Snapshot where nav is RIGHT NOW, so the next
+	// "player: MLS_LOADED" line (which gets the same snapshot) shows exactly how many titles nav moved
+	// through while the graph was still being built, with millisecond-precision timestamps on both.
+	if (CBDNavigator::Get().IsOpen()) {
+		BDNavLog(L"player: graph open requested, nav now at " + CBDNavigator::Get().DescribeNavPosition());
+	}
+
 	if (bUseThread) {
 		m_hGraphThreadEventOpen.ResetEvent();
 		m_pGraphThread->PostThreadMessage(CGraphThread::TM_OPEN, 0, (LPARAM)pOMD.release());
@@ -21546,6 +21628,29 @@ BOOL CMainFrame::OpenBDNav(const CString& path, BOOL bAddRecent)
 		return FALSE;
 	}
 
+	// BDMenu D-13 (2026-12-13, A Better Tomorrow): give the window its final 16:9 size now, before the
+	// cover and the first graph. It used to stay at the default size until MLS_LOADED and then grow;
+	// MPC Video Renderer kept a picture of that small "opening" window and showed it centred in the
+	// video area at the first format-change rebuild (user photo). Opening maximized never grew the
+	// window and never flashed, nor did EVR-CP -- so the window must not grow after the first graph.
+	{
+		const auto& s = AfxGetAppSettings();
+		WINDOWPLACEMENT wp = { sizeof(wp) };
+		GetWindowPlacement(&wp);
+		if (s.nPlaybackWindowMode && IsWindowVisible() && !m_bFullScreen && !IsD3DFullScreenMode()
+				&& wp.showCmd != SW_SHOWMAXIMIZED && wp.showCmd != SW_SHOWMINIMIZED) {
+			m_bBDNavPreZoom = true;
+			ZoomVideoWindow(false);
+			m_bBDNavPreZoom = false;
+			CRect rw;
+			GetWindowRect(&rw);
+			CString m;
+			m.Format(L"window: pre-sized for the disc before the first graph (%dx%d)", rw.Width(), rw.Height());
+			BDNavLog(m);
+			UpdateWindow();
+		}
+	}
+
 	if (nav.IsBDJDisc()) {
 		StartBDJLoadingAnim(nav.GetLabel());
 	}
@@ -21618,7 +21723,16 @@ LRESULT CMainFrame::OnBDNavNotify(WPARAM wParam, LPARAM lParam)
 	auto& nav = CBDNavigator::Get();
 	nav.NotifyHandled();
 	if (m_bBDNavActive && m_eMediaLoadState == MLS_LOADED) {
-		BDNavUpdateMenu(false);
+		// BDMenu: this handler runs for every ordinary notification (a new IG page, an audio/subtitle
+		// change, a chapter update, ...), independent of the held-back show gate armed in OnNotify().
+		// Calling BDNavUpdateMenu() here unconditionally used to defeat that gate for everything except
+		// the brief delay before this posted message is processed: the gate was only ever actually
+		// honoured by the 40 ms TIMER_STREAMPOSPOLLER poll (PollShowGate()), and this path raced it.
+		// Skip showing/updating the menu overlay while the gate is still engaged; audio/subtitle/chapter
+		// sync below does not depend on the menu being on screen yet, so it still runs every time.
+		if (!nav.IsMenuHoldPending()) {
+			BDNavUpdateMenu(false);
+		}
 		BDNavUpdateChapters();
 		const int pid = nav.TakeAudioPid();
 		if (pid > 0) {
@@ -21706,6 +21820,16 @@ void CMainFrame::BDNavRebuild()
 	m_bBDNavKeepSession = true;
 	CloseMedia(TRUE);
 	m_bBDNavKeepSession = false;
+
+	// BDMenu (2026-12-12): the old video output is gone; until the new graph presents its first
+	// frame the view shows whatever was last drawn on its own surface (on a BD-J disc: the loading
+	// cover). Black instead -- the same thing a disc player shows during a format change.
+	if (m_wndView.GetSafeHwnd()) {
+		CClientDC dc(&m_wndView);
+		CRect rc;
+		m_wndView.GetClientRect(&rc);
+		dc.FillSolidRect(rc, RGB(0, 0, 0));
+	}
 
 	m_bBDNavActive = true;
 	m_bBDNavMenuShown = false;
@@ -21970,6 +22094,16 @@ void CMainFrame::BDNavLogGraph()
 	BDNavLog(g_bBDNavNoQueueApplied ? L"menu overlay: synchronous subpicture queue" : L"menu overlay: buffered subpicture queue (windowed)");
 	BeginEnumFilters(m_pGB, pEF, pBF) {
 		BDNavLog(L"graph: " + CString(GetFilterName(pBF)));
+		if (GetCLSID(pBF) == CLSID_MPCVR) {
+			// BDMenu: which copy of MPC Video Renderer is running (bundled Filters\ or registered)
+			HMODULE hMod = nullptr;
+			WCHAR path[MAX_PATH] = {};
+			// the filter's vtable lives in the module that implements it
+			if (::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+					(LPCWSTR)*(void**)pBF.p, &hMod) && ::GetModuleFileNameW(hMod, path, MAX_PATH)) {
+				BDNavLog(CString(L"    renderer module: ") + path);
+			}
+		}
 		if (CComQIPtr<IAMStreamSelect> pSS = pBF.p) {
 			DWORD cStreams = 0;
 			if (SUCCEEDED(pSS->Count(&cStreams))) {
@@ -22023,8 +22157,18 @@ bool CMainFrame::BDNavKey(UINT vk)
 		return false;
 	}
 	if (!m_bBDNavMenuShown) {
+		const bool bRemote = nav.WantsRemoteKeys();
+		// BDMenu H1 (2026-12-10): on a Blu-ray title the left/right arrows step through the disc's
+		// chapter marks, like a player remote. Done here rather than in the global key table (the
+		// withdrawn BDMenuDefaults v3): ordinary files keep MPC-BE's 5 s arrow seek, PageUp/PageDown
+		// keep chapters, and a title without chapter marks falls through to the seek accelerator.
+		if (!bRemote && (vk == VK_LEFT || vk == VK_RIGHT) && m_pCB && m_pCB->ChapGetCount() > 0) {
+			BDNavLog(vk == VK_RIGHT ? L"user: right arrow -> next chapter" : L"user: left arrow -> previous chapter");
+			PostMessageW(WM_COMMAND, vk == VK_RIGHT ? ID_NAVIGATE_SKIPFORWARD : ID_NAVIGATE_SKIPBACK);
+			return true;
+		}
 		// BD-J intros / warnings: arrows and ENTER are remote keys for the disc (no seeking)
-		if (!(nav.WantsRemoteKeys() && (vk == VK_UP || vk == VK_DOWN || vk == VK_LEFT || vk == VK_RIGHT || vk == VK_RETURN))) {
+		if (!(bRemote && (vk == VK_UP || vk == VK_DOWN || vk == VK_LEFT || vk == VK_RIGHT || vk == VK_RETURN))) {
 			return false;
 		}
 	}
@@ -22214,6 +22358,16 @@ void CMainFrame::StopBDJLoadingAnim()
 	}
 	m_bBDJLoadingShow = false;
 	KillTimer(TIMER_BDJLOADING);
+	// BDMenu (2026-12-12, A Better Tomorrow): wipe the cover off the view's own surface now. The
+	// repaint below never reaches the video rect (OnEraseBkgnd excludes it once the media is loaded),
+	// so the cover stayed under the video and showed again whenever a format-change rebuild
+	// (HEVC intro -> H.264 menu) closed the video for ~1 s. Normal DC: a live renderer child is clipped.
+	if (m_wndView.GetSafeHwnd()) {
+		CClientDC dc(&m_wndView);
+		CRect rc;
+		m_wndView.GetClientRect(&rc);
+		dc.FillSolidRect(rc, RGB(0, 0, 0));
+	}
 	// one clean repaint: the cover disappears in the same frame the normal MLS_LOADED background
 	// (or the video itself, once it is ready to present) takes over - no half-drawn spinner left behind
 	if (m_wndView.GetSafeHwnd()) {

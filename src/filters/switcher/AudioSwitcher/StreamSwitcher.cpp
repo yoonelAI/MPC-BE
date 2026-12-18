@@ -48,6 +48,13 @@
 		_pMC->Run(); \
 
 
+// BDMenu D-9 (2026-12-09): bdnav.log is written by the app (BDNavLib.cpp). This filter is built as a
+// static library and linked into mpc-be64.exe under the _LIB configuration, so the symbol resolves at
+// link time. Guarded so the standalone "Release Filter" (.ax) configuration still builds.
+#ifdef _LIB
+extern void BDNavLog(const CString& line);
+#endif
+
 // BDMenu: a Blu-ray navigation graph cannot be seeked (the stream time would restart while the
 // navigation continues): the splitter switches streams in the running graph itself
 static bool IsBDNavGraph(IFilterGraph* pGraph)
@@ -1743,6 +1750,23 @@ STDMETHODIMP CStreamSwitcherFilter::Enable(long lIndex, DWORD dwFlags)
 
 	if (!pNewInputPin) {
 		return E_INVALIDARG;
+	}
+
+	// BDMenu D-9 (2026-12-09): in the Blu-ray navigation graph the switcher has a single input pin, so
+	// the disc selecting another audio stream does not change the pin at all -- the real switch already
+	// happened inside the splitter (it re-points its audio pin to the new PID without reconnecting).
+	// SelectInput() nonetheless blocks the pin and issues an unconditional DeliverBeginFlush/EndFlush,
+	// which makes the renderer throw away its ~200 ms queue. That is the audible dropout at ~23.0 s of
+	// the Poor Things intro (15 sessions, all 23.00-23.29 s, always on the 1101 selection), and it also
+	// hits every manual audio switch. Same input -> only forward the selection, no flush.
+	if (bBDNav && pNewInputPin == m_pInput) {
+		if (CComPtr<IAMStreamSelect> pSSF = pNewInputPin->GetStreamSelectionFilter()) {
+			pSSF->Enable(i, dwFlags);
+		}
+#ifdef _LIB
+		BDNavLog(L"switcher: same input, flush skipped");
+#endif
+		return S_OK;
 	}
 
 	SelectInput(pNewInputPin);

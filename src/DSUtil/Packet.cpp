@@ -118,6 +118,22 @@ void CPacketQueue::RemoveAll()
 	m_deque.clear();
 }
 
+// BDMenu D-12 follow-up (2026-12-09): see Packet.h. Walks the queue backwards under the queue lock, so
+// the caller gets the type of the last packet that would be thrown away by RemoveAll().
+bool CPacketQueue::GetLastMediaType(CMediaType& mt)
+{
+	std::unique_lock<std::mutex> lock(m_mutex);
+
+	for (auto it = m_deque.rbegin(); it != m_deque.rend(); ++it) {
+		if ((*it)->pmt) {
+			mt = *(*it)->pmt;
+			return true;
+		}
+	}
+
+	return false;
+}
+
 const size_t CPacketQueue::GetCount()
 {
 	std::unique_lock<std::mutex> lock(m_mutex);

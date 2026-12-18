@@ -716,7 +716,37 @@ STDMETHODIMP CMpegSplitterFilter::Load(LPCOLESTR pszFileName, const AM_MEDIA_TYP
 
 HRESULT CMpegSplitterFilter::DeliverPacket(std::unique_ptr<CPacket> p)
 {
+	// BDMenu D-12: a deferred live audio switch decides about the old and the new track's packets
+	if (m_pBDNavSource && m_dwBDNavSwitchTo != DWORD_MAX) {
+		if (BDNavAudioSwitchPacket(p)) {
+			return S_OK;
+		}
+	}
+
 	const DWORD TrackNumber = p->TrackNumber;
+
+	// BDMenu D-9 (2026-12-08, measurement): remember the last three audio packets that go downstream,
+	// so a clip change can say whether the old clip's final frame was complete. The audio-ness of a
+	// track is resolved once and cached.
+	if (m_pBDNavSource && p->rtStart != INVALID_TIME) {
+		auto itPid = m_d9AudioPid.find(TrackNumber);
+		if (itPid == m_d9AudioPid.end()) {
+			CBaseSplitterOutputPin* pPin = GetOutputPin(TrackNumber);
+			const bool bAudio = pPin && pPin->CurrentMediaType().majortype == MEDIATYPE_Audio;
+			itPid = m_d9AudioPid.emplace(TrackNumber, bAudio).first;
+		}
+		if (itPid->second) {
+			m_d9Ring[0] = m_d9Ring[1];
+			m_d9Ring[1] = m_d9Ring[2];
+			m_d9Ring[2].rtStart = p->rtStart;
+			m_d9Ring[2].rtStop = p->rtStop;
+			m_d9Ring[2].size = (UINT)p->size();
+			m_d9Ring[2].sync = p->bSyncPoint;
+			if (m_d9RingCount < 3) {
+				m_d9RingCount++;
+			}
+		}
+	}
 
 	if (m_bUseMVCExtension) {
 		if (TrackNumber == m_dwMVCExtensionTrackNumber) {
@@ -896,7 +926,9 @@ HRESULT CMpegSplitterFilter::DemuxNextPacket(const REFERENCE_TIME rtStartOffset)
 
 		if (h.payload && ISVALIDPID(h.pid)) {
 			const DWORD TrackNumber = h.pid;
-			if (GetOutputPin(TrackNumber) || TrackNumber == m_dwMVCExtensionTrackNumber || TrackNumber == m_dwSecondaryDVTrackNumber) {
+			// BDMenu D-12: the target of a pending audio switch is parsed before it owns the pin
+			if (GetOutputPin(TrackNumber) || TrackNumber == m_dwMVCExtensionTrackNumber || TrackNumber == m_dwSecondaryDVTrackNumber
+					|| TrackNumber == m_dwBDNavSwitchTo) {
 				const __int64 pos = m_pFile->GetPos();
 				CMpegSplitterFile::peshdr peshdr;
 				if (h.payloadstart
@@ -1552,6 +1584,26 @@ void CMpegSplitterFilter::DemuxSeek(REFERENCE_TIME rt)
 	m_rtSeekOffset  = INVALID_TIME;
 	m_rtStartOffset = 0;
 
+	// BDMenu D-12: a seek / graph restart drops everything queued -- a pending audio switch takes effect now
+	if (m_pBDNavSource) {
+		BDNavCommitPendingAudioSwitch(L"seek / restart", false);
+	}
+
+	// BDMenu P-1 (2026-12-07): a seek abandons the clip the fill was computed for, but nothing used
+	// to reset it -- m_rtBDNavSilenceNext kept the old position, so a seek made during a silent
+	// clip could resume filling from where the previous clip ended. BDNavClipChange() already does
+	// this, but it is not reached when the seek stays inside one clip. bRestoreType=false on
+	// purpose: the clip decides the media type further down, and restoring the old type here could
+	// hand the first post-seek packet the wrong one.
+	// BDMenu H4 (2026-12-10): restore the type after all. A seek inside one clip does NOT go through
+	// BDNavClipChange() ("clip N from byte ..." without "other streams"), so nothing else re-decides
+	// the pin's type: with false the real DTS/AC3 after the seek went down tagged as the silence LPCM.
+	// A clip change that follows still overrides this (it sets m_mtnew again).
+	if (m_bBDNavSilenceFill) {
+		std::lock_guard<std::recursive_mutex> lock(m_mtxBDNavStreams);
+		BDNavStopAudioSilence(true);
+	}
+
 	m_MVCExtensionQueue.clear();
 	m_MVCBaseQueue.clear();
 
@@ -1686,6 +1738,17 @@ bool CMpegSplitterFilter::DemuxLoop()
 	while (SUCCEEDED(hr) && !CheckRequest(nullptr)) {
 		hr = DemuxNextPacket(rtStartOffset);
 
+		// BDMenu D-12 fix (2026-12-09): execute a decided live audio switch here, at the outermost
+		// level of the demux loop. DemuxNextPacket() has returned, so no reference into pPackets is
+		// alive any more and the erase() done by BDNavApplyAudioSwitch() is safe.
+		if (m_pBDNavSource) {
+			BDNavApplyReadyAudioSwitch();
+		}
+
+		// BDMenu P-1: inside a clip that has no audio at all, keep the audio track's time line
+		// continuous with silence (see MpegSplitter.h). No-op unless such a gap is detected.
+		BDNavFillAudioSilence();
+
 		if (m_pBDNavSource) {
 			LONGLONG flushPos = 0;
 			const LONG gen = m_pBDNavSource->GetFlushGeneration(&flushPos);
@@ -1790,6 +1853,13 @@ bool CMpegSplitterFilter::DemuxLoop()
 		}
 	}
 
+	// BDMenu D-12 fix (2026-12-09): settle a pending live audio switch before this loop. The loop walks
+	// pPackets with a range-for and hands every entry to DeliverPacket(); a switch applied inside that
+	// call used to erase from the very container being iterated (iterator invalidation).
+	if (m_pBDNavSource) {
+		BDNavCommitPendingAudioSwitch(L"demux loop end", false);
+	}
+
 	for (auto& pPacket : pPackets) {
 		auto& p = pPacket.second;
 		if (p && p->bSyncPoint && GetOutputPin(p->TrackNumber)) {
@@ -1813,6 +1883,255 @@ static bool IsBDAudioType(const PES_STREAM_TYPE t)
 	}
 }
 
+// BDMenu P-1 (audio gap fill): keep the audio pin fed with silence while the disc plays a clip that
+// has no audio at all, so the audio renderer's clock advances normally instead of jumping forward by
+// the hole's length. See MpegSplitter.h for the full reasoning and the log evidence.
+void CMpegSplitterFilter::BDNavFillAudioSilence()
+{
+	if (!m_pBDNavSource || !m_bBDNavTiming || !m_pFile) {
+		return;
+	}
+
+	// the audio pin that is connected right now (the disc may switch it in-band)
+	DWORD aPid = 0;
+	{
+		std::lock_guard<std::recursive_mutex> lock(m_mtxBDNavStreams);
+		for (const auto& s : m_pFile->m_streams[CMpegSplitterFile::stream_type::audio]) {
+			if (GetOutputPin(s)) {
+				aPid = s;
+				break;
+			}
+		}
+	}
+	if (!aPid) {
+		return;
+	}
+
+	const REFERENCE_TIME vNow = m_rtBDNavLastVideo;
+	if (vNow == INVALID_TIME) {
+		return;
+	}
+
+	if (!m_bBDNavSilenceFill) {
+		const auto it = m_BDNavTrackLastRT.find(aPid);
+		if (it == m_BDNavTrackLastRT.end()) {
+			return;
+		}
+
+		// Detect a clip that has NO audio at all. Comparing "audio behind video" in TIME is wrong:
+		// the demuxer reads ahead in byte order, so video routinely sits a few hundred ms ahead of
+		// audio during perfectly normal playback (confirmed: gap 0.667 s with the real audio packet
+		// arriving 32 ms later). What is unambiguous is the CLIP the two tracks are in: video has
+		// already entered a newer clip while audio still sits in an older one, and stays there.
+		DWORD vPid = 0;
+		{
+			std::lock_guard<std::recursive_mutex> lock(m_mtxBDNavStreams);
+			for (const auto& s : m_pFile->m_streams[CMpegSplitterFile::stream_type::video]) {
+				if (GetOutputPin(s)) {
+					vPid = s;
+					break;
+				}
+			}
+		}
+		if (!vPid) {
+			return;
+		}
+		const auto itV = m_BDNavTrackSeq.find(vPid);
+		const auto itA = m_BDNavTrackSeq.find(aPid);
+		if (itV == m_BDNavTrackSeq.end() || itA == m_BDNavTrackSeq.end() || itV->second <= itA->second) {
+			m_dwBDNavGapTick = 0;   // both tracks in the same clip: nothing to fill
+			return;
+		}
+
+		// Require the gap to persist: a clip boundary is crossed by video first and by audio a
+		// little later even when the next clip DOES have audio, so only a sustained difference
+		// means the clip genuinely has no audio track.
+		// 2026-12-06 (2nd revision): the window is bounded from ABOVE by the demuxer itself, not
+		// chosen freely. Measured on 纵横四海 23:47: the demuxer enters the audio-less intro clip at
+		// 38.968 and races through the whole 15.6 s to the next clip by 39.741 -- 773 ms of wall
+		// clock. A 1000 ms confirmation therefore never matured: the counter was cleared by
+		// BDNavClipChange before the window elapsed, no silence was ever fed, and the intro flashed
+		// past again in 2.7 s (P-1 regression). 300 ms fires at 39.268, still 473 ms before the clip
+		// ends. Do not raise this without re-measuring that race on 纵横四海.
+		// The 300 ms window does let normal cross-clip jitter through (measured 0.332 / 0.348 s),
+		// which costs two media-type switches; with kLead now at 64 ms the overshoot that used to
+		// accompany it (0.544 s) is bounded to 64 ms, so the false trigger is harmless by design.
+		const DWORD now = ::GetTickCount();
+		if (!m_dwBDNavGapTick) {
+			m_dwBDNavGapTick = now;
+			return;
+		}
+		if (now - m_dwBDNavGapTick < 300) {
+			return;
+		}
+
+		const REFERENCE_TIME aLast = it->second;
+
+		CBaseSplitterOutputPin* pPin = GetOutputPin(aPid);
+		if (!pPin || !pPin->IsConnected()) {
+			return;
+		}
+		m_mtBDNavAudioOrig = pPin->CurrentMediaType();
+		m_bBDNavAudioOrigValid = (m_mtBDNavAudioOrig.majortype != GUID_NULL);
+
+		m_bBDNavSilenceFill  = true;
+		m_dwBDNavSilencePid  = aPid;
+		m_rtBDNavSilenceNext = aLast;
+		m_rtBDNavSilenceFrom = aLast;
+		m_bBDNavFillLimitLogged = false;
+
+		// Switch the pin to HDMV LPCM: all-zero PCM is valid silence in that format, so no
+		// encoder-side frame (AC3/DTS/...) has to be synthesised. Same media type the silent
+		// placeholder stream uses (MpegSplitterFile.cpp: AddPlaceholderAudioStream()).
+		CMediaType mt;
+		mt.majortype  = MEDIATYPE_Audio;
+		mt.subtype    = MEDIASUBTYPE_HDMV_LPCM_AUDIO;
+		mt.formattype = FORMAT_WaveFormatEx;
+		WAVEFORMATEX_HDMV_LPCM* wfe = (WAVEFORMATEX_HDMV_LPCM*)mt.AllocFormatBuffer(sizeof(WAVEFORMATEX_HDMV_LPCM));
+		memset(wfe, 0, sizeof(WAVEFORMATEX_HDMV_LPCM));
+		wfe->wFormatTag      = WAVE_FORMAT_PCM;
+		wfe->nChannels       = 2;
+		wfe->nSamplesPerSec  = 48000;
+		wfe->wBitsPerSample  = 16;
+		wfe->nBlockAlign     = wfe->nChannels * wfe->wBitsPerSample / 8;
+		wfe->nAvgBytesPerSec = wfe->nSamplesPerSec * wfe->nBlockAlign;
+		wfe->channel_conf    = 3; // stereo (FL, FR), same as the placeholder stream
+		wfe->cbSize          = sizeof(WAVEFORMATEX_HDMV_LPCM) - sizeof(WAVEFORMATEX);
+		SetNewMediaType(aPid, mt);
+
+		if (m_nBDNavSilenceLogs < 20) {
+			m_nBDNavSilenceLogs++;
+			CString m;
+			m.Format(L"splitter: audio gap detected (video %.3f s, audio %.3f s, gap %.3f s) -> filling silence on pid %u",
+				vNow / 1e7, aLast / 1e7, (vNow - aLast) / 1e7, aPid);
+			OnBDNavLog(m);
+		}
+	}
+
+	if (!m_bBDNavSilenceFill) {
+		return;   // nothing detected above: do not pay for StreamTime() on every demux iteration
+	}
+
+	// How far the fill may run ahead.
+	// EXPERIMENT F1 (2026-12-07, user-approved): this was playPos + 64 ms, and that limit made the
+	// fill a NO-OP on every disc whose audio-less clip is raced through faster than playback can
+	// reach the audio track's last timestamp. Measured 纵横四海: the fill starts at aLast = 0.960 s
+	// while playPos is still ~0.4 s, so "next + 32 ms <= playPos + 64 ms" is never true and ZERO
+	// packets are delivered -- bdnav.log says "filled to 0.960 s" on 21:20, 23:47 and 00:23, three
+	// times, silently. With DirectSound that was invisible (its clock is wall-clock driven, so the
+	// intro was paced at 1x without any silence); with MPC Audio Renderer it is fatal: the clock has
+	// no audio to follow, stalls, then jumps the whole hole at the clip boundary and flushes 373
+	// frames in 1.2 s. The fill therefore has to cover the audio-less CLIP, and vNow is the position
+	// that is guaranteed to be inside that clip -- it is how far video has been read, and the clip
+	// boundary caps it. kLead is gone on purpose: with vNow the limit is the clip end, not playback.
+	REFERENCE_TIME playPos = INVALID_TIME;
+	{
+		CRefTime tPlay;
+		if (SUCCEEDED(StreamTime(tPlay))) {
+			playPos = tPlay.m_time;
+		}
+	}
+	REFERENCE_TIME fillLimit = vNow;
+	constexpr REFERENCE_TIME kMaxBurst = 200000000;   // 20 s: sanity cap, a broken disc must not loop forever
+	if (fillLimit > m_rtBDNavSilenceNext + kMaxBurst) {
+		fillLimit = m_rtBDNavSilenceNext + kMaxBurst;
+	}
+	if (fillLimit < m_rtBDNavSilenceNext) {
+		fillLimit = m_rtBDNavSilenceNext;   // never fill backwards
+	}
+
+	// F1 diagnostic: one line per activation showing what bounded the fill. If the intro black
+	// screen of 坑 9 comes back, this is the line that says why.
+	if (!m_bBDNavFillLimitLogged && m_nBDNavSilenceLogs < 20) {
+		m_bBDNavFillLimitLogged = true;
+		CString sPos;
+		if (playPos == INVALID_TIME) {
+			sPos = L"invalid";
+		} else {
+			sPos.Format(L"%.3f s", playPos / 1e7);
+		}
+		CString m;
+		m.Format(L"splitter: silence fill bound: from %.3f s, playPos %s, vNow %.3f s, limit %.3f s",
+			m_rtBDNavSilenceFrom / 1e7, (LPCWSTR)sPos, vNow / 1e7, fillLimit / 1e7);
+		OnBDNavLog(m);
+	}
+
+	// 32 ms of 48 kHz stereo 16 bit per packet (AC3 frame duration, so the step matches the
+	// codec the track normally carries)
+	constexpr REFERENCE_TIME kDur   = 320000;
+	constexpr UINT           kBytes = 1536 * 2 * 2;
+	int guard = 0;
+	// F1: was 50 (1.6 s per call). The demuxer can cross the whole audio-less clip in 331 ms
+	// (measured 00:23: detection 31.434 -> clip change 31.765), which is far too short to reach
+	// 15.6 s at 1.6 s per call -- the hole would only be partly filled and the rest would still
+	// jump. 600 packets = 19.2 s, one clip's worth, and fillLimit caps it at the clip end anyway.
+	while (m_rtBDNavSilenceNext + kDur <= fillLimit && guard++ < 600) {
+		std::unique_ptr<CPacket> p(DNew CPacket());
+		p->TrackNumber    = m_dwBDNavSilencePid;
+		p->rtStart        = m_rtBDNavSilenceNext;
+		p->rtStop         = m_rtBDNavSilenceNext + kDur;
+		p->bSyncPoint     = TRUE;
+		p->bBDNavSilence  = true;   // already final stream time: no m_rtStart shift, no re-timing
+		p->SetCount(kBytes);
+		memset(p->data(), 0, kBytes);
+		m_rtBDNavSilenceNext += kDur;
+		DeliverPacket(std::move(p));
+	}
+}
+
+void CMpegSplitterFilter::BDNavStopAudioSilence(bool bRestoreType, REFERENCE_TIME rtReal)
+{
+	if (!m_bBDNavSilenceFill) {
+		return;
+	}
+	const DWORD aPid = m_dwBDNavSilencePid;
+	const REFERENCE_TIME rtFilledTo = m_rtBDNavSilenceNext;
+
+	// Top the fill up to exactly the real packet's time stamp: the audio renderer then sees a
+	// contiguous sample stream instead of a small forward gap (which would still make it nudge
+	// its reference clock).
+	constexpr REFERENCE_TIME kDur   = 320000;
+	constexpr UINT           kBytes = 1536 * 2 * 2;
+	int guard = 0;
+	while (rtReal != INVALID_TIME && m_rtBDNavSilenceNext + kDur <= rtReal && guard++ < 50) {
+		std::unique_ptr<CPacket> p(DNew CPacket());
+		p->TrackNumber    = aPid;
+		p->rtStart        = m_rtBDNavSilenceNext;
+		p->rtStop         = m_rtBDNavSilenceNext + kDur;
+		p->bSyncPoint     = TRUE;
+		p->bBDNavSilence  = true;
+		p->SetCount(kBytes);
+		memset(p->data(), 0, kBytes);
+		m_rtBDNavSilenceNext += kDur;
+		DeliverPacket(std::move(p));
+	}
+
+	m_bBDNavSilenceFill  = false;
+	m_dwBDNavSilencePid  = 0;
+	m_dwBDNavGapTick     = 0;
+	m_rtBDNavSilenceNext = INVALID_TIME;
+
+	if (bRestoreType && m_bBDNavAudioOrigValid && aPid) {
+		SetNewMediaType(aPid, m_mtBDNavAudioOrig);
+	}
+	m_bBDNavAudioOrigValid = false;
+
+	if (m_nBDNavSilenceLogs < 20) {
+		m_nBDNavSilenceLogs++;
+		CString m;
+		m.Format(L"splitter: audio gap fill stopped (pid %u, filled to %.3f s, real packet at %.3f s), media type restored",
+			aPid, rtFilledTo / 1e7, rtReal == INVALID_TIME ? -1.0 : rtReal / 1e7);
+		OnBDNavLog(m);
+	}
+}
+
+void CMpegSplitterFilter::OnBDNavAudioPacket(DWORD pid, REFERENCE_TIME rt)
+{
+	if (m_bBDNavSilenceFill && pid == m_dwBDNavSilencePid) {
+		BDNavStopAudioSilence(true, rt);
+	}
+}
+
 HRESULT CMpegSplitterFilter::BDNavClipChange(const CString& clipInfo)
 {
 	// BDMenu, demux thread, m_mtxBDNavStreams held. The file position is the first byte of the new clip:
@@ -1821,6 +2140,17 @@ HRESULT CMpegSplitterFilter::BDNavClipChange(const CString& clipInfo)
 	// and the playing audio pin switches its decoder with an in-band media type.
 	using st = CMpegSplitterFile::stream_type;
 	const DWORD t0 = GetTickCount();
+
+	// BDMenu D-12: the clip change decides the audio pin from the current pin map -- apply a pending
+	// live audio switch first (its queued packets belong to the old clip and are delivered as such)
+	BDNavCommitPendingAudioSwitch(L"clip change", true);
+
+	// BDMenu P-1: stop any silence fill before touching the audio pin. This function decides and
+	// sets the audio media type further down; a fill still running at that moment would deliver
+	// LPCM silence tagged with the NEW type (m_mtnew applies to the next packet on that pin).
+	if (m_bBDNavSilenceFill) {
+		BDNavStopAudioSilence(false);
+	}
 
 	CHdmvClipInfo ci;
 	if (FAILED(ci.ReadInfo(clipInfo)) || !ci.IsHdmv()) {
@@ -1868,6 +2198,15 @@ HRESULT CMpegSplitterFilter::BDNavClipChange(const CString& clipInfo)
 		}
 	}
 	audio = newAudio;
+	// BDMenu: do NOT re-add the placeholder here even if `audio` is temporarily empty at this point.
+	// Tried that for the (never tested) "consecutive silent clips" edge case; it broke the main case
+	// instead: a re-added placeholder keeps the same PID as the real new audio PID detection below has
+	// not resolved yet, so the activeAudio lookup further down (by PID) finds this fresh placeholder
+	// again instead of the just-detected real stream, and the switch attempt fails against the real
+	// decoder (confirmed in bdnav.log on 倩女幽魂: "the audio decoder does not accept ... (ffff)").
+	// If the new clip truly has no real audio either, this function falls through to "no audio stream
+	// found in the new clip" below and returns E_FAIL, which OnClipChangeDone() turns into a safe
+	// RequestRebuild() -- an acceptable fallback for that untested scenario, not a crash or stall.
 
 	CStringA palette;
 	if (!detect.empty()) {
@@ -1898,6 +2237,20 @@ HRESULT CMpegSplitterFilter::BDNavClipChange(const CString& clipInfo)
 			scan = std::max(stop, m_pFile->GetPos());
 		}
 		m_pBDNavSource->SetDetecting(FALSE);
+		// BDMenu P5 -> P6 prep (2026-12-06, 纵横四海 missing-intro follow-up): this detection scan is
+		// exempt from both the old and new read-ahead throttles (SetDetecting(TRUE) above) because the
+		// splitter needs to freely read ahead to identify the stream format -- but on a short intro clip
+		// (e.g. Once a Thief, ~15.6 s / ~1.5 MB) that exemption can by itself cover the disc's entire
+		// intro without either throttle ever having a chance to apply. Log how much this scan actually
+		// used (wall-clock time and bytes) so the next round can tell, with real numbers instead of a
+		// guess, how far below the "at most 1 s / 6 MB" cap it usually finishes, and design a safe way to
+		// bound it without breaking format detection.
+		if (m_pBDNavSource) {
+			CString mScan;
+			mScan.Format(L"splitter: detect scan used %u ms, %.1f KB (found=%d)",
+				::GetTickCount() - tScan, (scan - pos) / 1024.0, (int)bFound);
+			OnBDNavLog(mScan);
+		}
 		m_pFile->Seek(pos);
 		for (auto& s : audio) {
 			if (s.mts.empty()) {
@@ -1951,22 +2304,71 @@ HRESULT CMpegSplitterFilter::BDNavClipChange(const CString& clipInfo)
 		const CMediaType cur = pPin->CurrentMediaType();
 		if (to->pid != activeAudio || to->mt.subtype != cur.subtype) {
 			const CMediaType* pmt = nullptr;
+			CString rejectLog;
 			if (CComQIPtr<IPin> pPinTo = pPin->GetConnected()) {
+				int idx = 0;
 				for (const auto& mt : to->mts) {
-					if (S_OK == pPinTo->QueryAccept(&mt)) {
+					const HRESULT hrQA = pPinTo->QueryAccept(&mt);
+					if (S_OK == hrQA) {
 						pmt = &mt;
 						break;
 					}
+					// BDMenu diagnostic (untested transition: placeholder -> first real audio stream):
+					// dump exactly what was offered and why the connected pin declined it.
+					PIN_INFO pi = {};
+					CString toName = L"?";
+					if (pPinTo->QueryPinInfo(&pi) == S_OK && pi.pFilter) {
+						FILTER_INFO fi = {};
+						if (pi.pFilter->QueryFilterInfo(&fi) == S_OK) {
+							toName = fi.achName;
+							if (fi.pGraph) { fi.pGraph->Release(); }
+						}
+						pi.pFilter->Release();
+					}
+					rejectLog.AppendFormat(L" [mts[%d]: subtype=%s formattype=%s cbFormat=%u -> %s rejected hr=0x%08x]",
+						idx, CStringFromGUID(mt.subtype).GetString(), CStringFromGUID(mt.formattype).GetString(), mt.cbFormat, toName.GetString(), hrQA);
+					idx++;
 				}
 			}
 			const CString name = FormatStreamName(*to, st::audio);
 			if (!pmt) {
-				OnBDNavLog(L"splitter: clip change: the audio decoder does not accept " + name);
+				CString curDesc;
+				curDesc.AppendFormat(L"current pin type: subtype=%s formattype=%s cbFormat=%u",
+					CStringFromGUID(cur.subtype).GetString(), CStringFromGUID(cur.formattype).GetString(), cur.cbFormat);
+				OnBDNavLog(L"splitter: clip change: the audio decoder does not accept " + name + L"; " + curDesc + rejectLog);
 				return E_FAIL;
+			}
+			// BDMenu D-9 (2026-12-08, measurement): what the old clip actually handed downstream last
+			{
+				CString m3;
+				m3.Format(L"splitter: last audio packets before clip change (%d):", m_d9RingCount);
+				for (int i = 0; i < m_d9RingCount; i++) {
+					CString t;
+					t.Format(L" [%.3f-%.3f s, %u B, sync %d]",
+						m_d9Ring[i].rtStart == INVALID_TIME ? -1.0 : m_d9Ring[i].rtStart / 1e7,
+						m_d9Ring[i].rtStop == INVALID_TIME ? -1.0 : m_d9Ring[i].rtStop / 1e7,
+						m_d9Ring[i].size, (int)m_d9Ring[i].sync);
+					m3 += t;
+				}
+				OnBDNavLog(m3);
 			}
 			// the last packet of the old clip goes out with the old type
 			auto it = pPackets.find(activeAudio);
 			if (it != pPackets.end() && it->second) {
+				// BDMenu D-9 (2026-12-08, measurement): the pending old-clip packet is delivered only
+				// when it is a sync point; otherwise it is dropped. A dropped frame is about the size of
+				// the hole measured between the intro's audio end (26.187 s) and the menu clip's start
+				// (26.228 s) -- 41 ms. Record what is actually pending before touching the rule.
+				{
+					CString m2;
+					m2.Format(L"splitter: clip change: pending audio pts %.3f s, stop %.3f s, %u bytes, sync %d -> %s",
+						it->second->rtStart == INVALID_TIME ? -1.0 : it->second->rtStart / 1e7,
+						it->second->rtStop == INVALID_TIME ? -1.0 : it->second->rtStop / 1e7,
+						(unsigned)it->second->size(),
+						(int)it->second->bSyncPoint,
+						it->second->bSyncPoint ? L"delivered" : L"dropped");
+					OnBDNavLog(m2);
+				}
 				if (it->second->bSyncPoint) {
 					DeliverPacket(std::move(it->second));
 				}
@@ -2003,6 +2405,14 @@ void CMpegSplitterFilter::BDNavResync()
 {
 	// BDMenu: the disc jumped (user action). Drop everything that is queued for the old
 	// position and continue the new data at the current playback time.
+	// BDMenu D-12: a pending live audio switch takes effect now, its queue belongs to the old position
+	// BDMenu H4 (2026-12-10): a disc jump abandons a running silence fill too -- its next time stamp
+	// belongs to the old position. Restore the real type first, then let a pending switch rename.
+	if (m_bBDNavSilenceFill) {
+		BDNavStopAudioSilence(true);
+	}
+	BDNavCommitPendingAudioSwitch(L"disc jump", false);
+
 	pPackets.clear();
 	m_MVCExtensionQueue.clear();
 	m_MVCBaseQueue.clear();
@@ -2033,6 +2443,213 @@ void CMpegSplitterFilter::BDNavResync()
 	DLog(L"CMpegSplitterFilter::BDNavResync() : flushed, new data at stream time %I64d", target);
 }
 
+void CMpegSplitterFilter::BDNavRequestAudioSwitch(DWORD from, DWORD to, const std::vector<CMediaType>& mts)
+{
+	// BDMenu D-12, Enable() (UI thread, m_mtxBDNavStreams held): only record the request
+	CString m;
+	{
+		CAutoLock lock(&m_csBDNavSwitch);
+		// BDMenu D-12 fix (2026-12-09): a switch that is decided but not yet executed already owns the
+		// pin's target. A request arriving in that window has to start from that target -- the pin
+		// itself still carries the old track, so reading it here would produce a wrong 'from'.
+		if (m_pBDNavSwitchReady) {
+			if (m_pBDNavSwitchReady->to == to) {
+				return;   // the decided switch already goes there
+			}
+			from = m_pBDNavSwitchReady->to;
+		}
+		if (m_pBDNavSwitch) {
+			if (m_pBDNavSwitch->to == to) {
+				return;   // already requested
+			}
+			// a second request before the first one took effect: the pin still carries the first 'from'
+			from = m_pBDNavSwitch->from;
+			m_pBDNavSwitch.reset();
+			m_dwBDNavSwitchTo = DWORD_MAX;
+			if (from == to) {
+				m.Format(L"splitter: audio switch back to %04x before the pending one took effect -> cancelled", to);
+			}
+		}
+		if (m.IsEmpty()) {
+			auto s = std::make_unique<BDNavAudioSwitch>();
+			s->from = from;
+			s->to   = to;
+			s->mts  = mts;
+			s->tick = GetTickCount();
+			m_pBDNavSwitch = std::move(s);
+			m_dwBDNavSwitchTo = to;
+			m.Format(L"splitter: audio switch %04x -> %04x requested, applied at a time stamp", from, to);
+		}
+	}
+	OnBDNavLog(m);
+}
+
+bool CMpegSplitterFilter::BDNavAudioSwitchPacket(std::unique_ptr<CPacket>& p)
+{
+	// BDMenu D-12, demux thread. Raw time stamps (before BDNavTimePacket) of the two tracks compare
+	// directly as long as both belong to the same clip.
+	// BDMenu H7 (2026-12-10): synthetic silence carries final stream times, not raw ones -- it must
+	// not take part in the raw time comparison below (it passes through untouched).
+	if (p->bBDNavSilence) {
+		return false;
+	}
+	constexpr REFERENCE_TIME kStale = 2 * UNITS;   // a new-track packet this far from the old track: left over
+	LPCWSTR reason = nullptr;
+	bool bConsumed = false;
+	{
+		CAutoLock lock(&m_csBDNavSwitch);
+		BDNavAudioSwitch* s = m_pBDNavSwitch.get();
+		if (!s) {
+			return false;
+		}
+		const DWORD track = p->TrackNumber;
+		const REFERENCE_TIME rt = p->rtStart;
+		if (track == s->from || track == s->to) {
+			if (s->epoch < 0) {
+				s->epoch = p->nBDNavEpoch;
+			} else if (p->nBDNavEpoch != s->epoch) {
+				reason = L"clip boundary";   // time stamps of two clips cannot be compared: switch here
+			}
+		}
+		if (!reason && track == s->from) {
+			if (s->mode == 2) {
+				bConsumed = true;   // the new track takes over at rtSwitch, the old one is no longer needed
+			} else if (s->mode == 1 && rt != INVALID_TIME && rt >= s->rtSwitch) {
+				bConsumed = true;   // the old track reached the new one
+				reason = L"old track reached the new one";
+			} else {
+				if (rt != INVALID_TIME) {
+					s->rtOldLast = rt;
+				}
+				if (s->mode == 1) {
+					s->nOldAfter++;
+				}
+			}
+		} else if (!reason && track == s->to) {
+			bConsumed = true;
+			if (s->mode == 0) {
+				if (rt != INVALID_TIME
+						&& (s->rtOldLast == INVALID_TIME || std::abs(rt - s->rtOldLast) < kStale)) {
+					s->rtNewFirst = rt;
+					if (s->rtOldLast == INVALID_TIME || rt > s->rtOldLast) {
+						s->mode = 1;   // new track is ahead: the old one plays on up to it
+						s->rtSwitch = rt;
+						s->queue.emplace_back(std::move(p));
+					} else {
+						s->mode = 2;   // new track lags: stop the old one, skip the new one forward to it
+						s->rtSwitch = s->rtOldLast;
+						s->nNewSkipped++;
+					}
+				} else {
+					s->nNewSkipped++;   // untimed start or a left-over packet from an earlier time
+				}
+			} else if (s->mode == 1) {
+				s->queue.emplace_back(std::move(p));
+				if (s->queue.size() > 512) {
+					reason = L"queue limit";
+				}
+			} else {
+				if (rt != INVALID_TIME && rt > s->rtSwitch) {
+					s->queue.emplace_back(std::move(p));
+					reason = L"new track caught up";
+				} else {
+					s->nNewSkipped++;
+				}
+			}
+		}
+		if (!reason && GetTickCount() - s->tick > 3000) {
+			reason = L"timeout";   // e.g. the new track has no data here: behave as before
+		}
+		if (reason) {
+			// BDMenu D-12 fix (2026-12-09): do NOT apply the switch here. The caller is
+			// HandleMPEGPacket(), which still holds "std::unique_ptr<CPacket>& p = pPackets[...]" and
+			// writes to it right after this returns; applying here would erase that very entry. Hand the
+			// switch over to the demux loop instead, where no such reference exists.
+			s->reason = reason;
+			m_pBDNavSwitchReady = std::move(m_pBDNavSwitch);
+			m_dwBDNavSwitchTo = DWORD_MAX;
+		}
+	}
+	return bConsumed;
+}
+
+void CMpegSplitterFilter::BDNavApplyAudioSwitch(std::unique_ptr<BDNavAudioSwitch> s, LPCWSTR reason, bool bDeliverQueue)
+{
+	// BDMenu D-12, demux thread: the actual switch -- same in-band media type change as before
+	// BDMenu H7 (2026-12-10): a fill on the old pid would keep tagging packets with a pid that no longer
+	// owns the pin; stop it (the rename below sets the new track's type), detection restarts on 'to'.
+	if (m_bBDNavSilenceFill && m_dwBDNavSilencePid == s->from) {
+		BDNavStopAudioSilence(false);
+	}
+	const HRESULT hr = RenameOutputPin(s->from, s->to, s->mts, FALSE);
+	// a partly assembled old-track packet would come out with a stale time stamp on a later switch back
+	pPackets.erase(s->from);
+	m_d9AudioPid.erase(s->from);
+	m_d9AudioPid.erase(s->to);
+
+	REFERENCE_TIME rtFirst = INVALID_TIME;
+	unsigned nDelivered = 0;
+	const unsigned nQueued = (unsigned)s->queue.size();
+	if (bDeliverQueue && SUCCEEDED(hr)) {
+		for (auto& q : s->queue) {
+			if (rtFirst == INVALID_TIME) {
+				rtFirst = q->rtStart;
+			}
+			__super::DeliverPacket(std::move(q));
+			nDelivered++;
+		}
+	}
+	s->queue.clear();
+
+	CString m;
+	if (rtFirst != INVALID_TIME && s->rtOldLast != INVALID_TIME) {
+		m.Format(L"splitter: audio switch %04x -> %04x applied (%s) after %u ms: old track ran on %d packets, new track skipped %d, delivered %u/%u queued; old last %.3f s, new first %.3f s (new %+.0f ms after old)%s",
+			s->from, s->to, reason, GetTickCount() - s->tick, s->nOldAfter, s->nNewSkipped, nDelivered, nQueued,
+			s->rtOldLast / 1e7, rtFirst / 1e7, (rtFirst - s->rtOldLast) / 1e4,
+			SUCCEEDED(hr) ? L"" : L", rename FAILED");
+	} else {
+		m.Format(L"splitter: audio switch %04x -> %04x applied (%s) after %u ms: old track ran on %d packets, new track skipped %d, delivered %u/%u queued%s",
+			s->from, s->to, reason, GetTickCount() - s->tick, s->nOldAfter, s->nNewSkipped, nDelivered, nQueued,
+			SUCCEEDED(hr) ? L"" : L", rename FAILED");
+	}
+	OnBDNavLog(m);
+}
+
+void CMpegSplitterFilter::BDNavApplyReadyAudioSwitch()
+{
+	// BDMenu D-12 fix (2026-12-09), demux thread: the only place a deferred switch is executed from.
+	// Called at the outermost level of DemuxLoop(), i.e. after DemuxNextPacket() has returned, so the
+	// "pPackets[...]" reference held by HandleMPEGPacket() is out of scope and the erase() inside
+	// BDNavApplyAudioSwitch() can no longer free memory that is still being written to.
+	std::unique_ptr<BDNavAudioSwitch> s;
+	{
+		CAutoLock lock(&m_csBDNavSwitch);
+		s = std::move(m_pBDNavSwitchReady);
+	}
+	if (s) {
+		LPCWSTR reason = s->reason;
+		BDNavApplyAudioSwitch(std::move(s), reason, true);
+	}
+}
+
+void CMpegSplitterFilter::BDNavCommitPendingAudioSwitch(LPCWSTR reason, bool bDeliverQueue)
+{
+	// BDMenu D-12, demux thread
+	// a decided switch is executed first: the pending one was requested later, so its 'from' assumes
+	// the pin the ready one is about to create
+	BDNavApplyReadyAudioSwitch();
+
+	std::unique_ptr<BDNavAudioSwitch> s;
+	{
+		CAutoLock lock(&m_csBDNavSwitch);
+		s = std::move(m_pBDNavSwitch);
+		m_dwBDNavSwitchTo = DWORD_MAX;
+	}
+	if (s) {
+		BDNavApplyAudioSwitch(std::move(s), reason, bDeliverQueue);
+	}
+}
+
 bool CMpegSplitterFilter::BuildPlaylist(LPCWSTR pszFileName, CHdmvClipInfo::CPlaylist& Items, BOOL bReadMVCExtension/* = TRUE*/)
 {
 	m_rtPlaylistDuration = 0;
@@ -2059,6 +2676,29 @@ bool CMpegSplitterFilter::BuildChapters(LPCWSTR pszFileName, CHdmvClipInfo::CPla
 
 // IAMStreamSelect
 
+// BDMenu: the silent placeholder audio stream (AddPlaceholderAudioStream()) is never exposed in the
+// audio track menu / IAMStreamSelect enumeration; these two helpers skip over it consistently in
+// Count() / Info() / Enable() below so indices stay in sync across all three.
+static int VisibleStreamCount(const CMpegSplitterFile::CStreamList& streams)
+{
+	return (int)std::count_if(streams.cbegin(), streams.cend(), [](const CMpegSplitterFile::stream& s) {
+		return !s.bPlaceholder;
+	});
+}
+
+static const CMpegSplitterFile::stream* NthVisibleStream(const CMpegSplitterFile::CStreamList& streams, int n)
+{
+	for (const auto& s : streams) {
+		if (s.bPlaceholder) {
+			continue;
+		}
+		if (n-- == 0) {
+			return &s;
+		}
+	}
+	return nullptr;
+}
+
 STDMETHODIMP CMpegSplitterFilter::Count(DWORD* pcStreams)
 {
 	CheckPointer(pcStreams, E_POINTER);
@@ -2067,7 +2707,7 @@ STDMETHODIMP CMpegSplitterFilter::Count(DWORD* pcStreams)
 	*pcStreams = 0;
 
 	for (int i = CMpegSplitterFile::stream_type::video; i <= CMpegSplitterFile::stream_type::subpic; i++) {
-		(*pcStreams) += m_pFile->m_streams[i].size();
+		(*pcStreams) += VisibleStreamCount(m_pFile->m_streams[i]);
 	}
 
 	if (m_pFile->m_programs.GetValidCount() > 1) {
@@ -2119,17 +2759,17 @@ STDMETHODIMP CMpegSplitterFilter::Enable(long lIndex, DWORD dwFlags)
 	for (int type = CMpegSplitterFile::stream_type::video, j = 0; type <= CMpegSplitterFile::stream_type::subpic; type++) {
 		auto& streams = m_pFile->m_streams[type];
 
-		const int cnt = streams.size();
+		const int cnt = VisibleStreamCount(streams);
 
 		if (lIndex >= j && lIndex < j + cnt) {
 			lIndex -= j;
 
-			const auto it = std::next(streams.cbegin(), lIndex);
-			if (it == streams.cend()) {
+			const auto* pTo = NthVisibleStream(streams, (int)lIndex);
+			if (!pTo) {
 				return E_UNEXPECTED;
 			}
 
-			CMpegSplitterFile::stream to = *it;
+			CMpegSplitterFile::stream to = *pTo;
 
 			for (const auto& from : streams) {
 				if (!GetOutputPin(from)
@@ -2157,6 +2797,12 @@ STDMETHODIMP CMpegSplitterFilter::Enable(long lIndex, DWORD dwFlags)
 						}
 					}
 					if (bAccept) {
+						if (type == CMpegSplitterFile::stream_type::audio) {
+							// BDMenu D-12: audio switches at a time stamp, not at the current byte position
+							// (the tracks are multiplexed with different lead -> a byte switch leaves a hole)
+							BDNavRequestAudioSwitch(from, to, to.mts);
+							return S_OK;
+						}
 						const HRESULT hr2 = RenameOutputPin(from, to, to.mts, FALSE);
 						DLog(L"CMpegSplitterFilter::Enable() : BDNav live switch %u -> %u, hr = 0x%08x", (DWORD)from, (DWORD)to, hr2);
 						return hr2;
@@ -2299,17 +2945,17 @@ STDMETHODIMP CMpegSplitterFilter::Info(long lIndex, AM_MEDIA_TYPE** ppmt, DWORD*
 	for (int type = CMpegSplitterFile::stream_type::video, j = 0; type <= CMpegSplitterFile::stream_type::subpic; type++) {
 		auto& streams = m_pFile->m_streams[type];
 
-		const int cnt = streams.size();
+		const int cnt = VisibleStreamCount(streams);
 
 		if (lIndex >= j && lIndex < j + cnt) {
 			lIndex -= j;
 
-			const auto it = std::next(streams.cbegin(), lIndex);
-			if (it == streams.cend()) {
+			const auto* pVisible = NthVisibleStream(streams, (int)lIndex);
+			if (!pVisible) {
 				return E_UNEXPECTED;
 			}
 
-			CMpegSplitterFile::stream s = *it;
+			CMpegSplitterFile::stream s = *pVisible;
 			const auto pStream = m_ClipInfo.FindStream(s.pid);
 
 			if (ppmt) {
@@ -2317,6 +2963,12 @@ STDMETHODIMP CMpegSplitterFilter::Info(long lIndex, AM_MEDIA_TYPE** ppmt, DWORD*
 			}
 			if (pdwFlags) {
 				*pdwFlags = GetOutputPin(s) ? (AMSTREAMSELECTINFO_ENABLED | AMSTREAMSELECTINFO_EXCLUSIVE) : 0;
+				// BDMenu D-12: a deferred audio switch already counts as the selection (the player reads it
+				// back to sync the disc; reporting the old track for those few hundred ms would switch back)
+				const DWORD swTo = m_dwBDNavSwitchTo;
+				if (swTo != DWORD_MAX && type == CMpegSplitterFile::stream_type::audio) {
+					*pdwFlags = ((DWORD)s == swTo) ? (AMSTREAMSELECTINFO_ENABLED | AMSTREAMSELECTINFO_EXCLUSIVE) : 0;
+				}
 				if (s.codec == CMpegSplitterFile::stream_codec::TELETEXT
 						&& s.tlxPage != m_tlxCurrentPage) {
 					*pdwFlags = 0;

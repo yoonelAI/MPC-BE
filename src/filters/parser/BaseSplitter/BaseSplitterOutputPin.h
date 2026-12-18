@@ -81,6 +81,15 @@ protected:
 	std::vector<CMediaType> m_mts;
 	CPacketQueue m_queue;
 
+	// BDMenu D-12 follow-up (2026-12-09): a media type change that was still sitting in m_queue when a
+	// flush cleared it. The change only exists on the packet that carried it, so without this the parser
+	// pin re-arms the first packet after the flush with its OLD m_mt and the decoder keeps decoding the
+	// new track with the old codec -- no output at all (bdnav.log 22:06:37, switch to 1100 + seek 1.4 s
+	// later, 25.8 s of silence). Re-armed on the first packet after the flush by QueuePacket().
+	CMediaType	m_mtLostInFlush;
+	bool		m_bMtLostInFlush = false;
+	CCritSec	m_csMtLost;
+
 	HRESULT			m_hrDeliver	= S_OK;
 	LONG			m_nBDNavMarkPending = 0;   // BDMenu: a marked packet went into the parser (id), the next parsed packet reports it
 	REFERENCE_TIME	m_rtStart	= 0;
@@ -116,6 +125,12 @@ public:
 
 	DECLARE_IUNKNOWN;
 	STDMETHODIMP NonDelegatingQueryInterface(REFIID riid, void** ppv);
+
+	// BDMenu diagnostic (2026-12-08, user-approved): how many packets are already waiting inside this
+	// pin when the splitter blocks handing it the next one. A full queue means the block is backpressure
+	// from downstream (decoder/renderer not draining), not a slow disc read -- the two look identical in
+	// the "deliver blocked" line otherwise.
+	size_t GetQueuedPackets() { return m_queue.GetCount(); }
 
 	HRESULT SetName(LPCWSTR pName);
 

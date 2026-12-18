@@ -41,7 +41,7 @@ static HRESULT IsRendererAvailable(int VideoRendererType)
 		case VIDRNDT_SYNC:
 			return CheckFilterCLSID(CLSID_EnhancedVideoRenderer);
 		case VIDRNDT_MPCVR:
-			return CheckFilterCLSID(CLSID_MPCVR);
+			return CheckMPCVRAvailable();   // BDMenu: bundled copy counts (portable)
 		case VIDRNDT_DXR:
 			return CheckFilterCLSID(CLSID_DXR);
 		case VIDRNDT_MADVR:
@@ -542,7 +542,7 @@ void CPPageVideo::OnBnClickedDefault()
 
 	UpdateData(FALSE);
 
-	HRESULT hr = CheckFilterCLSID(CLSID_MPCVR);
+	HRESULT hr = CheckMPCVRAvailable();
 	SelectByItemData(m_cbVideoRenderer, (S_OK == hr) ? VIDRNDT_MPCVR : VIDRNDT_EVR_CP);
 
 	m_cbEVROutputRange.SetCurSel(0);
@@ -588,7 +588,14 @@ void CPPageVideo::OnVideoRenderPropClick()
 	CComPtr<IBaseFilter> pBF;
 	CComQIPtr<ISpecifyPropertyPages> pSPP = FindFilter(clsid, AfxGetMainFrame()->m_pGB);
 	if (!pSPP) {
-		pBF.CoCreateInstance(clsid); pSPP = pBF;
+		if (clsid == CLSID_MPCVR) {
+			CComPtr<IUnknown> pUnk;
+			if (SUCCEEDED(CreateMPCVRInstance(nullptr, &pUnk))) {
+				pSPP = pUnk;
+			}
+		} else {
+			pBF.CoCreateInstance(clsid); pSPP = pBF;
+		}
 	}
 	if (pSPP) {
 		CComPropertySheet ps(ResStr(IDS_PROPSHEET_PROPERTIES), this);

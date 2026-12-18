@@ -82,6 +82,12 @@ extern bool				IsCLSIDRegistered(const CLSID& clsid);
 
 // return S_OK if installed and available, S_FALSE if installed but not available, E_FAIL if not installed
 extern HRESULT			CheckFilterCLSID(const CLSID& clsid);
+// BDMenu (2026-12-13): MPC Video Renderer shipped next to the exe (Filters\MpcVideoRenderer[64].ax).
+// The portable package cannot register it (needs admin), so the player loads its own copy directly;
+// the installer puts the same file there and registers it. Bundled copy first, registered one second.
+extern CStringW		GetBundledMPCVRPath();                     // empty if not shipped
+extern HRESULT			CheckMPCVRAvailable();                     // S_OK = bundled or registered and present
+extern HRESULT			CreateMPCVRInstance(IUnknown* pUnkOuter, IUnknown** ppUnk);
 
 extern void				CStringToBin(CStringW str, std::vector<BYTE>& data);
 extern CStringW			BinToCString(const BYTE* ptr, size_t len);

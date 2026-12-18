@@ -68,6 +68,39 @@ class __declspec(uuid("601D2A2B-9CDE-40bd-8650-0485E3522727"))
 	REFERENCE_TIME    m_rtLastQueuedSampleTimeEnd;
 	REFERENCE_TIME    m_rtEstimateSlavingJitter;
 	REFERENCE_TIME    m_rtCurrentRenderedTime;
+	// BDMenu D-10 (2026-12-08): set when NewSegment() re-based the next sample time on the running
+	// clock. The first packet of that segment then adopts its own time stamp instead of being treated
+	// as a discontinuity -- the gap is pipeline lead, not a jump, and moving the clock for it would
+	// push video ahead of audio.
+	volatile bool     m_bSegmentRebase = false;
+
+	// BDMenu D-9 (2026-12-08, measurement): set when the audio client was kept across an input format
+	// change; the next buffer actually written logs how long the output went without new data and how
+	// far the audio clock moved meanwhile. clockDelta < wallDelta means the device really was starved
+	// (a real audible gap); clockDelta == wallDelta means the queue covered it.
+	DWORD             m_dwD9KeptTick = 0;
+	REFERENCE_TIME    m_rtD9KeptClock = 0;
+	// first sample after that change: its start vs the previous sample's end (decoder-output gap)
+	bool              m_bD9LogFirstSample = false;
+	REFERENCE_TIME    m_rtD9PrevSampleEnd = INVALID_TIME;
+
+	// BDMenu D-9 (2026-12-09, measurement): the output side. "ahead" in the reader only measures video,
+	// so an audio gap shorter than the splitter's 300 ms report threshold is invisible there. These two
+	// observe what the device actually got: an underrun (queue empty while running -> silence written)
+	// and the real queue depth in milliseconds.
+	DWORD             m_dwUnderrunStartTick = 0;   // 0 = not currently underrunning
+	DWORD             m_dwUnderrunLogTick = 0;     // rate limit for the "starts" line
+	int               m_nUnderrunLogs = 0;         // hard cap, so a permanently dry queue cannot flood
+	DWORD             m_dwQueueDepthTick = 0;      // 500 ms sampler
+
+	// BDMenu D-9 (2026-12-09, measurement): a run of all-zero samples arriving from the decoder. The
+	// output side checked out (queue full, no underrun, no gap, no clock jump) while the dropout is
+	// audible at a fixed position, so the samples themselves are the only remaining suspect. Measured
+	// before the downmix: zero here = decoder, signal here = the 6 -> 2 mix.
+	REFERENCE_TIME    m_rtSilentRunStart = INVALID_TIME;  // INVALID = no run in progress
+	REFERENCE_TIME    m_rtSilentRunLast = 0;              // end of the last zero sample
+	bool              m_bSilentRunLogged = false;         // this run was already reported
+	int               m_nSilentRunLogs = 0;               // hard cap
 
 	BOOL              m_bUseDefaultDevice;
 

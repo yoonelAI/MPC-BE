@@ -206,7 +206,8 @@ STDMETHODIMP CMPCVRAllocatorPresenter::CreateRenderer(IUnknown** ppRenderer)
 	CheckPointer(ppRenderer, E_POINTER);
 	ASSERT(!m_pMPCVR);
 
-	HRESULT hr = m_pMPCVR.CoCreateInstance(CLSID_MPCVR, GetOwner());
+	// BDMenu: bundled Filters\\MpcVideoRenderer64.ax first (portable, unregistered), then the registered one
+	HRESULT hr = CreateMPCVRInstance(GetOwner(), &m_pMPCVR);
 	if (FAILED(hr)) {
 		return hr;
 	}

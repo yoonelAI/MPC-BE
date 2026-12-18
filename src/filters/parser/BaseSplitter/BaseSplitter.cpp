@@ -321,6 +321,9 @@ void CBaseSplitterFilter::BDNavTimePacket(CPacket* p, CBaseSplitterOutputPin* pP
 		m_rtBDNavAVEnd = INVALID_TIME;
 		m_rtBDNavLastOut = INVALID_TIME;
 		m_rtBDNavLastVideo = INVALID_TIME;
+		m_rtBDNavVideoEnd = INVALID_TIME;
+		m_rtBDNavAudioEnd = INVALID_TIME;
+		m_rtBDNavBoundaryEnd = INVALID_TIME;
 		if (oldOff != INVALID_TIME) {
 			const REFERENCE_TIME delta = -raw - oldOff;
 			CString m;
@@ -335,6 +338,9 @@ void CBaseSplitterFilter::BDNavTimePacket(CPacket* p, CBaseSplitterOutputPin* pP
 		m_BDNavTrackLastRT.clear();   // same reason: old time stamps are from before the jump
 		m_BDNavEpochOff[seq] = resync - raw;
 		m_rtBDNavAVEnd = INVALID_TIME;
+		m_rtBDNavVideoEnd = INVALID_TIME;
+		m_rtBDNavAudioEnd = INVALID_TIME;
+		m_rtBDNavBoundaryEnd = INVALID_TIME;
 	}
 
 	REFERENCE_TIME off;
@@ -349,13 +355,35 @@ void CBaseSplitterFilter::BDNavTimePacket(CPacket* p, CBaseSplitterOutputPin* pP
 			// anywhere, e.g. 600 s: the renderer would wait that long)
 			off = m_BDNavEpochOff.empty() ? -raw : m_BDNavEpochOff.rbegin()->second;
 		} else {
-			// next clip / disc seek: right after the audio and video sent so far (B-frames: the latest
-			// packet is not the latest picture -> the maximum)
-			off = m_rtBDNavAVEnd + kFrame - raw;
+			// next clip / disc seek: right after BOTH tracks have ended (m_rtBDNavBoundaryEnd).
+			// The old rule added one frame to the latest packet START -- right for the picture, wrong
+			// for the audio: that single frame was the audible hole (D-9, 41.7 ms on Poor Things).
+			const REFERENCE_TIME rtOldStart = m_rtBDNavAVEnd + kFrame;
+			const REFERENCE_TIME rtBoundary = (m_rtBDNavBoundaryEnd != INVALID_TIME) ? m_rtBDNavBoundaryEnd : rtOldStart;
+			off = rtBoundary - raw;
 			CString m;
 			m.Format(L"splitter: clip %ld starts on track %u, time stamps from %.3f s, continues at %.3f s",
 				seq, p->TrackNumber, raw / 1e7, (raw + off) / 1e7);
 			OnBDNavLog(m);
+
+			// BDMenu D-9 fix (2026-12-09): the numbers behind the choice, kept for verification.
+			// "gap was" is what the old rule left, "gap now" is what remains -- Poor Things clip 5
+			// should read 41.7 ms -> 6.2 ms.
+			if (m_rtBDNavVideoEnd != INVALID_TIME || m_rtBDNavAudioEnd != INVALID_TIME) {
+				const REFERENCE_TIME ve = m_rtBDNavVideoEnd;
+				const REFERENCE_TIME ae = m_rtBDNavAudioEnd;
+				const REFERENCE_TIME ref = (ae != INVALID_TIME) ? ae : ve;
+				CString mb;
+				mb.Format(L"splitter: clip %ld boundary: video end %.3f s, audio end %.3f s, start %.3f s (was %.3f s) | audio gap was %+.1f ms, now %+.1f ms",
+					seq,
+					(ve == INVALID_TIME) ? -1.0 : ve / 1e7,
+					(ae == INVALID_TIME) ? -1.0 : ae / 1e7,
+					rtBoundary / 1e7,
+					rtOldStart / 1e7,
+					(double)(rtOldStart - ref) / 10000.0,
+					(double)(rtBoundary - ref) / 10000.0);
+				OnBDNavLog(mb);
+			}
 		}
 		m_BDNavEpochOff[seq] = off;
 		while (m_BDNavEpochOff.size() > 8) {
@@ -441,6 +469,36 @@ void CBaseSplitterFilter::BDNavTimePacket(CPacket* p, CBaseSplitterOutputPin* pP
 		if (m_rtBDNavAVEnd == INVALID_TIME || p->rtStart > m_rtBDNavAVEnd) {
 			m_rtBDNavAVEnd = p->rtStart;
 		}
+		// BDMenu D-9 fix (2026-12-09): keep each track's own end point, then take the later one as the
+		// place where the next clip starts. A single "latest packet start" value cannot express this:
+		// adding one frame to it is right for the picture but wrong for the audio, which is exactly
+		// what left the 41.7 ms hole at Poor Things clip 5.
+		if (bVideo) {
+			const REFERENCE_TIME ve = p->rtStart + kFrame;
+			if (m_rtBDNavVideoEnd == INVALID_TIME || ve > m_rtBDNavVideoEnd) {
+				m_rtBDNavVideoEnd = ve;
+			}
+		} else {
+			const REFERENCE_TIME ae = (p->rtStop > p->rtStart) ? p->rtStop : p->rtStart;
+			if (m_rtBDNavAudioEnd == INVALID_TIME || ae > m_rtBDNavAudioEnd) {
+				m_rtBDNavAudioEnd = ae;
+			}
+		}
+		{
+			const REFERENCE_TIME ve = m_rtBDNavVideoEnd;
+			const REFERENCE_TIME ae = m_rtBDNavAudioEnd;
+			REFERENCE_TIME be = (ve != INVALID_TIME) ? ve : ae;
+			if (ae != INVALID_TIME && (be == INVALID_TIME || ae > be)) {
+				be = ae;
+			}
+			m_rtBDNavBoundaryEnd = be;
+		}
+		// BDMenu P-1: a real audio packet arrived -- let the filter stop injecting silence and
+		// restore the audio pin's media type before this packet is delivered (m_mtnew is applied
+		// further down in DeliverPacket()).
+		if (!bVideo) {
+			OnBDNavAudioPacket(p->TrackNumber, p->rtStart);
+		}
 	}
 	if (m_rtBDNavLastOut == INVALID_TIME || p->rtStart > m_rtBDNavLastOut) {
 		m_rtBDNavLastOut = p->rtStart;
@@ -458,14 +516,27 @@ HRESULT CBaseSplitterFilter::DeliverPacket(std::unique_ptr<CPacket> p)
 	}
 
 	if (p->rtStart != INVALID_TIME) {
-		m_rtCurrent = p->rtStart;
+		// BDMenu F1-followup (2026-12-07): synthetic silence must NOT become the reported position.
+		// m_rtCurrent feeds GetPositions() and get_CurrentMarker(), so letting a fill run to 16.5 s
+		// pushed the seek bar straight to the end of the intro (twice: once per activation, 16.512 s
+		// and 18.161 s) and left it frozen there afterwards. Silence is not content -- only real
+		// packets may move the reported position. Nothing else reads m_rtCurrent (it is not the
+		// read anchor), so this changes reporting only.
+		if (!p->bBDNavSilence) {
+			m_rtCurrent = p->rtStart;
+		}
 
-		p->rtStart -= m_rtStart;
-		p->rtStop -= m_rtStart;
+		// BDMenu P-1: a synthetic silence packet already carries final stream times (see CPacket::
+		// bBDNavSilence) -- do not shift it by m_rtStart and do not re-time it through the clip
+		// epoch logic, or the fill would land at the wrong position again.
+		if (!p->bBDNavSilence) {
+			p->rtStart -= m_rtStart;
+			p->rtStop -= m_rtStart;
+		}
 
 		ASSERT(p->rtStart <= p->rtStop);
 
-		if (m_bBDNavTiming) {
+		if (m_bBDNavTiming && !p->bBDNavSilence) {
 			BDNavTimePacket(p.get(), pPin);
 		} else if (m_nBDNavMarkArm && !Contains(m_BDNavMarkTagged, p->TrackNumber)) {
 			m_BDNavMarkTagged.push_back(p->TrackNumber);
@@ -491,6 +562,29 @@ HRESULT CBaseSplitterFilter::DeliverPacket(std::unique_ptr<CPacket> p)
 	DWORD TrackNumber = p->TrackNumber;
 	BOOL bDiscontinuity = p->bDiscontinuity;
 
+	// BDMenu diagnostic (2026-12-06, user-approved): the gap between two audio packets. A 32 ms AC3
+	// frame means anything over ~300 ms is real starvation -- and it says whether the audio side went
+	// quiet BEFORE the picture froze (clock stopped -> renderer waits) or after (reader stalled first).
+	// 2026-12-09: threshold 300 -> 40 ms. The disc's fixed-position stutter (Poor Things, ~1 s before
+	// the end of the searchlight intro) was invisible at 300 ms. 40 ms still leaves every normal DTS-HD
+	// MA packet below the line (its frame is 1536 samples = 32 ms, measured 31-32 ms in the log) while
+	// catching the 41.7 ms class of hole. A 20 ms first attempt reported every single frame.
+	const REFERENCE_TIME rtDiagPts = p->rtStart;
+	{
+		const CMediaType& mtDiag = pPin->CurrentMediaType();
+		if (m_bBDNavTiming && mtDiag.majortype == MEDIATYPE_Audio) {
+			const DWORD nowTick = ::GetTickCount();
+			if (m_dwBDNavAudioDeliverTick && nowTick - m_dwBDNavAudioDeliverTick >= 40 && m_nBDNavDeliverLogs < 80) {
+				m_nBDNavDeliverLogs++;
+				CString m;
+				m.Format(L"splitter: audio pin %u delivery gap %u ms (next pts %.3f s)",
+					TrackNumber, nowTick - m_dwBDNavAudioDeliverTick, rtDiagPts / 1e7);
+				OnBDNavLog(m);
+			}
+			m_dwBDNavAudioDeliverTick = nowTick;
+		}
+	}
+
 #if defined(DEBUG_OR_LOG) && 0
 	DLog(L"[%u]: d%d s%d p%d, b=%Iu, [%20I64d - %20I64d]",
 		  p->TrackNumber,
@@ -498,7 +592,33 @@ HRESULT CBaseSplitterFilter::DeliverPacket(std::unique_ptr<CPacket> p)
 		  p->GetCount(), p->rtStart, p->rtStop);
 #endif
 
+	const DWORD dwDeliverT0 = ::GetTickCount();
 	hr = pPin->QueuePacket(std::move(p));
+
+	// BDMenu diagnostic (2026-12-06, user-approved): how long did handing this packet to the pin block?
+	// A pin that blocks here is waiting for its downstream (decoder / renderer allocator) -- a completely
+	// different cause than the reader having no data, and the frame counter cannot tell the two apart.
+	const DWORD dwDeliverMs = ::GetTickCount() - dwDeliverT0;
+	if (dwDeliverMs >= 300 && m_bBDNavTiming && m_nBDNavDeliverLogs < 80) {
+		m_nBDNavDeliverLogs++;
+		const CMediaType& mtDiag = pPin->CurrentMediaType();
+		// BDMenu diagnostic (2026-12-08, user-approved): record what the block looked like from THIS
+		// side. A blocked QueuePacket() alone cannot tell "downstream is not draining" from "disc read
+		// is slow"; the pin's own queue depth separates them, and an unconsumed media type for this
+		// track is the signature of H-3 (RenameOutputPin(..., FALSE) leaves the downstream on the old
+		// type until new samples arrive). state: 0=stopped 1=paused 2=running.
+		bool bNewTypePending = false;
+		{
+			CAutoLock cAutoLockMt(&m_csmtnew);
+			bNewTypePending = m_mtnew.find(TrackNumber) != m_mtnew.end();
+		}
+		CString m;
+		m.Format(L"splitter: deliver blocked %u ms on pin %u (%s), pts %.3f s, queued %u pkt, state %d, newtype_pending %d",
+			dwDeliverMs, TrackNumber,
+			mtDiag.majortype == MEDIATYPE_Audio ? L"audio" : (mtDiag.majortype == MEDIATYPE_Video ? L"video" : L"other"),
+			rtDiagPts / 1e7, (unsigned)pPin->GetQueuedPackets(), (int)m_State, bNewTypePending ? 1 : 0);
+		OnBDNavLog(m);
+	}
 
 	if (S_OK != hr) {
 		auto it = std::find(m_pActivePins.begin(), m_pActivePins.end(), pPin);
@@ -591,6 +711,9 @@ STDMETHODIMP CBaseSplitterFilter::Stop()
 	CAutoLock cAutoLock(this);
 
 	DeliverBeginFlush();
+	// BDMenu D-8: give the filter a chance to release a reader that is blocked waiting for data the
+	// disc will not deliver (BD-J still menu). Must happen BEFORE the blocking CallWorker below.
+	OnStopping();
 	CallWorker(CMD_EXIT);
 	DeliverEndFlush();
 

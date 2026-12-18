@@ -10,8 +10,19 @@
 #include "BDNavReader.h"
 
 static const uint64_t kLongTitle90k   = 10ull * 60 * 90000;   // >= 10 min: treat as main feature
-static const DWORD    kAutoMenuDelay  = 2500;                 // ms of playback before auto menu
-static const unsigned long long kAutoMenuBytes = 8ull * 1024 * 1024;
+// BDMenu (2026-12-06): was 2500 ms. KARA's pop-up is authored to appear with the feature, so a flat
+// 2.5 s read as a defect. Note the timer was NOT the whole delay -- see kAutoMenuBytes below, which
+// is what actually gated the request (2.62 s of reading at ~3.05 MB/s). 500 ms is enough for the IG
+// plane to exist; if the disc ignores the request that early, kAutoMenuRetryDelay below fires one
+// more attempt, so the worst case is exactly the old behaviour.
+static const DWORD    kAutoMenuDelay  = 500;                  // ms of playback before auto menu
+static const DWORD    kAutoMenuRetryDelay = 2000;             // ms after the first request: retry once
+// BDMenu (2026-12-06): was 8 MB, inherited from the 2026-11-24 design ("the disc is really playing
+// the feature"). Measured on KARA 23:49: TITLE 1 at read 36.9 MB, request at 44.9 MB -- exactly
+// +8.0 MB, and that took 2.622 s, so the 500 ms timer above was never the binding constraint. 1 MB
+// is reached in ~330 ms, which lets the timer decide; the retry covers a disc that seeks right after
+// TITLE 1. Do not raise this without re-measuring TITLE 1 -> menu visible on KARA.
+static const unsigned long long kAutoMenuBytes = 1ull * 1024 * 1024;
 static const DWORD    kUserJumpWindow = 15000;                // ms after user input: jumps flush the buffer
 
 bool g_bBDNavSubpicNoQueue  = false;
@@ -192,6 +203,12 @@ static const WCHAR* EventName(uint32_t e)
 	}
 }
 
+// BDMenu D-9 (2026-12-08): tells the MPC Audio Renderer that Blu-ray navigation is playing, so it may
+// pin its shared-mode output to the device mix format (see g_bMpcAudioRendererNavActive in
+// MpcAudioRenderer.cpp). Cleared in Close() and on the navigation-fallback path so ordinary file
+// playback never sees the pinned behaviour.
+extern bool g_bMpcAudioRendererNavActive;
+
 bool CBDNavigator::Open(const CString& path, HWND hNotify, CString& err)
 {
 	Close();
@@ -295,6 +312,12 @@ bool CBDNavigator::Open(const CString& path, HWND hNotify, CString& err)
 		m_libLogBudget = 4 * 1024 * 1024;
 		m_dwLibLogTick = ::GetTickCount();
 		m_dwUserActionTick = 0;
+		// a leftover tick from the PREVIOUS disc's last mouse move/key made a brand-new disc's very
+		// first automatic menu look "prompted by recent input" (bUnprompted false in OnNotify's
+		// held-back check) and skip the hold-back it needed -- this is what showed A Chinese Ghost
+		// Story II's menu button immediately while ACGS I (opened with no such stale value) correctly
+		// held back.
+		m_dwInputTick = 0;
 		m_bAlignWarned = false;
 		m_bUserJumpPending = false;
 		m_bJumpEventPending = false;
@@ -321,6 +344,10 @@ bool CBDNavigator::Open(const CString& path, HWND hNotify, CString& err)
 
 		m_anchors.clear();
 		m_bSeekPending = false;
+		m_barPlaylist = -1;
+		m_dwBarSince = 0;
+		m_bBarEstablished = false;
+		m_bBarOverOsd = false;
 		m_chapters.clear();
 		m_chapterCache.clear();
 		m_chaptersPlaylist = -1;
@@ -372,6 +399,8 @@ bool CBDNavigator::Open(const CString& path, HWND hNotify, CString& err)
 		fwrite(u8.GetString(), 1, u8.GetLength(), f);
 		fclose(f);
 	}
+	// BDMenu D-9: from here on the graph is fed by Blu-ray navigation (see the extern above)
+	g_bMpcAudioRendererNavActive = true;
 	return true;
 }
 
@@ -457,6 +486,7 @@ CString CBDNavigator::PrepareClipInfoPath()
 
 void CBDNavigator::Close()
 {
+	g_bMpcAudioRendererNavActive = false;   // BDMenu D-9: back to the untouched renderer path
 	BDNAV* nav = nullptr;
 	{
 		CAutoLock lock(&m_csNav);
@@ -515,6 +545,20 @@ bool CBDNavigator::IsOpen()
 {
 	CAutoLock lock(&m_csNav);
 	return m_nav != nullptr;
+}
+
+CString CBDNavigator::DescribeNavPosition()
+{
+	// BDMenu diagnostic (2026-12-05, 纵横四海 missing-intro race): snapshot only, no behavior change.
+	CAutoLock lock(&m_csNav);
+	if (!m_nav) {
+		return L"nav closed";
+	}
+	CString s;
+	s.Format(L"title=%d playlist=%d playitem=%d pos=%.3fs",
+		m_title, m_playlist, m_playitem,
+		CBDNavLib::Get().bdnav_tell_time(m_nav) / 90000.0);
+	return s;
 }
 
 void CBDNavigator::FlushLibLog()
@@ -603,6 +647,19 @@ int CBDNavigator::ReadTS(BYTE* out, int outcap, bool& bEvent, bool& bFlush, std:
 		return n;
 	}
 
+	// BDMenu (2026-12-04, REVERTED 2026-12-05): tried calling bdnav_set_scr() here on every single
+	// read to feed libbluray our playback clock, hoping it would let BD_OVERLAY_FLUSH/BD_ARGB_OVERLAY_FLUSH
+	// report a real pts instead of -1. Confirmed by the library's own debug log that every single call
+	// was rejected ("timestamp before clip start") -- its internal clock register apparently never
+	// initialises in this read-ahead/navigation mode, regardless of what we feed it; this is a
+	// libbluray-internal limitation, not something fixable from this side (see HANDOVER.md). Worse:
+	// calling it here, in the hot read loop (many times per second), turned every one of those
+	// guaranteed-to-fail calls into an extra library-internal debug log write under a global lock --
+	// confirmed in logs to coincide exactly with a user-visible freeze right as a clip switch/menu
+	// appearance (when this loop is already running hot). Removed; NowPts() is kept for the sparse,
+	// infrequent call sites (mouse/key/menu-call) where this cost does not apply, even though the pts
+	// they pass is equally rejected there -- those are inert, not harmful.
+
 	BDNAV_EVENT ev = {};
 	if (m_bShowMarkerReq.exchange(false)) {
 		QueueMarker(kMarkMenuShow);   // stream time of the data read when the BD-J menu appeared
@@ -687,6 +744,9 @@ int CBDNavigator::ReadTS(BYTE* out, int outcap, bool& bEvent, bool& bFlush, std:
 		if (!m_bMenuSeen && !m_bFallbackPosted && ::GetTickCount() - m_dwPlayTick < 20000 && m_hNotify) {
 			m_bFallbackPosted = true;
 			BDNavLog(L"navigation failed at the start -> original playback");
+			// BDMenu D-9: navigation is being abandoned, so the renderer must return to its normal
+			// path before the plain-video playback starts
+			g_bMpcAudioRendererNavActive = false;
 			::PostMessageW(m_hNotify, WM_BDNAV_NOTIFY, kNotifyFallback, 0);
 		}
 		return -1;
@@ -967,8 +1027,14 @@ bool CBDNavigator::CheckFormatChange(CString& extra)
 		why = L"switching in the running graph disabled (bdnav_nosoftswitch.txt)";
 	} else if (BDNavVideoCodecs(v) != BDNavVideoCodecs(m_graphSigV)) {
 		why = L"other video codec";
-	} else if (m_graphSigA.IsEmpty() != a.IsEmpty()) {
-		why = a.IsEmpty() ? L"no audio in the new clip" : L"the graph has no audio";
+	} else if (a.IsEmpty() && !m_graphSigA.IsEmpty()) {
+		// audio -> no audio: still rebuilds (no real test case for this direction yet, see HANDOVER)
+		why = L"no audio in the new clip";
+	} else if (m_graphSigA.IsEmpty() && !a.IsEmpty()) {
+		// BDMenu: no audio -> has audio (e.g. the silent intro before the first menu clip on a disc).
+		// The splitter always keeps a silent placeholder audio pin on a clip with no real audio
+		// (see AddPlaceholderAudioStream()), so the graph already has an audio pin to switch
+		// in-band (BDNavClipChange) and does not need to rebuild just for this.
 	}
 	CString clpi;
 	if (why.IsEmpty()) {
@@ -1237,25 +1303,53 @@ void CBDNavigator::CheckAutoMenu()
 {
 	// User decision 2026-11-24: if the disc goes straight into the main feature
 	// (no menu shown), call up the menu automatically.
-	if (m_bAutoMenuDone || m_bMenuSeen) {
+	if (m_bMenuSeen) {
+		m_bAutoMenuRetry = false;   // the disc showed a menu on its own (or ours worked): nothing to do
 		return;
 	}
 	if (m_title < 1 || m_title == 0xFFFF || m_playlistDur < kLongTitle90k) {
 		return;
 	}
-	if (::GetTickCount() - m_titleTick < kAutoMenuDelay || m_total - m_titleBytes < kAutoMenuBytes) {
+	if (m_total - m_titleBytes < kAutoMenuBytes) {
 		return;
 	}
 
-	m_bAutoMenuDone = true;
-	auto& lib = CBDNavLib::Get();
-	if (m_popupAvail || m_bBDJTitle) {
-		lib.bdnav_user_input(m_nav, -1, BDNAV_KEY_POPUP);
-		BDNavLog(L"auto menu: main title started without menu -> pop-up menu");
-	} else {
-		const int r = lib.bdnav_menu_call(m_nav, -1);
-		BDNavLog(r ? L"auto menu: main title started without menu -> top menu"
-		           : L"auto menu: top menu call refused by disc");
+	const DWORD now = ::GetTickCount();
+	if (!m_bAutoMenuDone) {
+		if (now - m_titleTick < kAutoMenuDelay) {
+			return;
+		}
+
+		m_bAutoMenuDone = true;
+		m_dwAutoMenuTick = now;
+		m_bAutoMenuRetry = true;   // armed: if no plane shows up, ask once more below
+		auto& lib = CBDNavLib::Get();
+		const int64_t pts = NowPts();
+		if (m_popupAvail || m_bBDJTitle) {
+			lib.bdnav_user_input(m_nav, pts, BDNAV_KEY_POPUP);
+			BDNavLog(L"auto menu: main title started without menu -> pop-up menu");
+		} else {
+			const int r = lib.bdnav_menu_call(m_nav, pts);
+			BDNavLog(r ? L"auto menu: main title started without menu -> top menu"
+			           : L"auto menu: top menu call refused by disc");
+		}
+		return;
+	}
+
+	// One retry: an early request can be silently ignored while the disc is still bringing its IG
+	// plane up. This keeps the early fire safe -- the worst case is the old flat 2.5 s wait.
+	if (m_bAutoMenuRetry && now - m_dwAutoMenuTick >= kAutoMenuRetryDelay) {
+		m_bAutoMenuRetry = false;
+		auto& lib = CBDNavLib::Get();
+		const int64_t pts = NowPts();
+		if (m_popupAvail || m_bBDJTitle) {
+			lib.bdnav_user_input(m_nav, pts, BDNAV_KEY_POPUP);
+			BDNavLog(L"auto menu: no menu plane yet -> pop-up menu retried");
+		} else {
+			const int r = lib.bdnav_menu_call(m_nav, pts);
+			BDNavLog(r ? L"auto menu: no menu plane yet -> top menu retried"
+			           : L"auto menu: top menu retry refused by disc");
+		}
 	}
 }
 
@@ -1281,7 +1375,7 @@ void CBDNavigator::CheckHoverHeartbeat()
 	m_nHoverTraceBudget--;
 	// re-querying bdnav_mouse_select with the same coordinates does not move the cursor on the disc's
 	// side; it only re-evaluates the hit test, same as libbluray does on any repeated mouse event
-	const int r = CBDNavLib::Get().bdnav_mouse_select(m_nav, -1, m_lastMouseX, m_lastMouseY);
+	const int r = CBDNavLib::Get().bdnav_mouse_select(m_nav, NowPts(), m_lastMouseX, m_lastMouseY);
 	CString m;
 	m.Format(L"menu idle: cursor at (%d,%d) hit=%d, %u ms since last input, read %.1f MB",
 		m_lastMouseX, m_lastMouseY, r, m_dwUserActionTick ? now - m_dwUserActionTick : 0, m_total / 1048576.0);
@@ -1319,6 +1413,12 @@ REFERENCE_TIME CBDNavigator::GetDeliveredVideoTime()
 {
 	CAutoLock lock(&m_csReader);
 	return m_pReader ? m_pReader->GetDeliveredVideoNow() : 0;
+}
+
+ULONGLONG CBDNavigator::GetUnreadBytes()
+{
+	CAutoLock lock(&m_csReader);
+	return m_pReader ? m_pReader->GetUnreadBytesNow() : 0;
 }
 
 void CBDNavigator::AddAnchor(REFERENCE_TIME rtStream, const Marker& m)
@@ -1390,17 +1490,74 @@ bool CBDNavigator::GetTitlePos(REFERENCE_TIME& pos, REFERENCE_TIME& dur)
 			}
 		}
 		if (cur && !m_bSeekPending) {
+			const DWORD tick = ::GetTickCount();
 			if (cur->flags & (kMarkTopMenu | kMarkInteractive)) {
+				m_dwBarSince = 0;
 				return true;   // top menu / interactive title: no seek bar
 			}
-			if (cur->dur > 0 && cur->dur < 60 * UNITS) {
+			// TEMPORARY DIAGNOSTIC (2026-12-06, user-approved, no mockup needed): the "< 1 min" rule was
+			// disabled so a short intro showed its own seek bar. Reason: mpv shows the intro progress
+			// bar and the clip-boundary stall sits right at its end; we normally hide that bar, which
+			// makes the same stall look like it happens "after the menu".
+			// CLOSED 2026-12-07: the diagnostic did its job (纵横四海 intro measured 331 frames /
+			// 13.7 s at 24 fps; 倩女幽魂 playlist 28.6 s -> the "29 s" in D-6). While enabled it also
+			// exposed its own artifact: the bar sweeps twice on the black transition because the
+			// position is reset at each of the three duration changes (intro 15.6 s -> 00005 1.0 s ->
+			// menu 403.2 s). That is a display artifact of the diagnostic, not a playback defect --
+			// frames advance +3/+4 per 140 ms straight across the boundary. Rule restored below.
+			static const bool kTempShowShortTitleSeekBar = false;
+			if (!kTempShowShortTitleSeekBar && cur->dur > 0 && cur->dur < 60 * UNITS) {
+				m_dwBarSince = 0;
 				return true;   // logos, warnings, short intros (< 1 min): no seek bar
 			}
-			if ((cur->flags & kMarkBDJ) && cur->dur < (REFERENCE_TIME)kLongTitle90k * 1000 / 9 && menu) {
-				return true;   // BD-J menu over a short clip (e.g. language selection)
-			}
-			if ((cur->flags & kMarkBDJ) && menu && cur->dur > (REFERENCE_TIME)4 * 3600 * UNITS) {
-				return true;   // BD-J menu background loop (Poor Things: 5 h playlist)
+			// BDMenu (2026-12-05): these used to be two separate duration bands (< 10 min "short BD-J
+			// menu e.g. language selection" and > 4 h "BD-J menu background loop e.g. Poor Things"),
+			// leaving an unguarded gap in between. Real discs land in that gap: Lolita / 12 Angry Men /
+			// A Better Tomorrow (all BD-J menu authored as a plain numbered Title, not the disc's
+			// top-menu/first-play slot, so kMarkTopMenu/kMarkInteractive do not apply either) each have
+			// a menu background clip around 30-60 minutes long (confirmed in bdnav.log: Lolita's menu
+			// playlist reports 3480.5 s), so neither existing band caught it and the progress bar showed
+			// over what is visually just a looping menu background. The two bands never needed the
+			// duration split in the first place: once we already know (a) this title is BD-J and (b) our
+			// own overlay plane is actually visible right now, that combination alone is the real signal
+			// "this is a BD-J menu screen", independent of how long its background clip happens to run --
+			// unify into one rule. (HDMV discs, e.g. KARA's own pop-up over the 2.7 h concert feature, are
+			// untouched: they carry no kMarkBDJ flag at all, so this rule was never involved there.)
+			// BDMenu D-11 (2026-12-08): "overlay visible" is not only a menu screen. Poor Things' feature
+			// (00800.mpls, 8500 s, BD-J title 1) draws its own timeline OSD for ~5 s after every jump, so
+			// the rule above hid our bar and chapter marks on each click and they came back ~3 s after
+			// the OSD went away. Before 2026-12-05 the 8500 s feature fell between the two duration
+			// bands and was never hidden -- this is the regression. A menu screen shows its overlay
+			// from the start; a feature had its bar on screen first. So: keep the bar over the overlay
+			// once this playlist's bar was established (30 s uninterrupted, or a seek-bar jump).
+			if ((cur->flags & kMarkBDJ) && menu) {
+				if (!(cur->playlist == m_barPlaylist && m_bBarEstablished)) {
+					m_dwBarSince = 0;
+					m_bBarOverOsd = false;
+					return true;   // BD-J menu with its overlay visible: no seek bar, any background clip length
+				}
+				if (!m_bBarOverOsd) {
+					m_bBarOverOsd = true;
+					CString msg;
+					msg.Format(L"seek bar: kept over the disc's own overlay (%05d.mpls, bar established before it appeared)", cur->playlist);
+					BDNavLog(msg);
+				}
+			} else {
+				m_bBarOverOsd = false;
+				if (cur->playlist != m_barPlaylist) {
+					m_barPlaylist = cur->playlist;
+					m_bBarEstablished = false;
+					m_dwBarSince = 0;
+				}
+				if (!m_dwBarSince) {
+					m_dwBarSince = tick | 1;
+				}
+				if (!m_bBarEstablished && tick - m_dwBarSince >= 30000) {
+					m_bBarEstablished = true;
+					CString msg;
+					msg.Format(L"seek bar: %05d.mpls established (on screen 30 s)", cur->playlist);
+					BDNavLog(msg);
+				}
 			}
 		}
 	}
@@ -1469,6 +1626,11 @@ bool CBDNavigator::SeekTitle(REFERENCE_TIME pos)
 		m_seekSeq  = m_markerSeq;
 		m_seekPos  = pos;
 		m_seekTick = ::GetTickCount();
+		// BDMenu D-11: a jump with the seek bar on screen proves this playlist is seekable content,
+		// not a menu screen -- its bar must survive the disc's OSD that the jump triggers
+		if (m_dwBarSince && m_barPlaylist >= 0) {
+			m_bBarEstablished = true;
+		}
 	}
 	FlushLibLog();
 	return true;
@@ -1536,20 +1698,94 @@ void CBDNavigator::OnNotify(int plane, int reason)
 					// something"; it reads 0 for the whole intro clip right after Run(), the one case this
 					// guard exists for, so it let the very first menu button through immediately. Use the
 					// real one-shot paint signal from CChildView::OnPaint (via SetRealPaintSeen) instead.
-					const bool bHold = (p.argb_source && (!lastInput || now - lastInput > 5000) && m_bRealPaintSeen.load()) || m_bRebuildPending;
+					// That paint-seen signal only exists for the BD-J ARGB overlay path. Plain HDMV discs (no
+					// BD-J) have no equivalent -- this used to be masked by the fact that this exact moment
+					// (silent intro -> clip with audio) always forced a full graph rebuild, and
+					// m_bRebuildPending alone already held the menu back. Now that this case can run as a
+					// soft, in-graph clip switch (no rebuild), m_bRebuildPending stays false and nothing was
+					// holding the menu back for HDMV -- it showed up as soon as the IG layer existed, which
+					// can be well before the on-screen picture has actually reached that point (the reader is
+					// allowed to run far ahead of real playback; see the read-ahead throttle in
+					// BDNavReader.cpp). Generalise the guard with the same signal the throttle itself uses:
+					// how far what has been delivered is ahead of what has actually played.
+					const REFERENCE_TIME rtNow = GetStreamTime();
+					const REFERENCE_TIME aheadRT = GetDeliveredVideoTime() - rtNow;
+					// Every earlier version of this guard tried to PRE-JUDGE, at the instant the menu appears,
+					// whether the picture has "really" fallen behind enough to be worth waiting for -- by
+					// seconds-ahead thresholds (tuned through 1.5 s, then 8 s, both wrong for some disc), then
+					// by comparing "which playlist is on screen" to "which playlist the data belongs to" (a
+					// comparison that is itself racy: the disc's own notification that the IG plane has new
+					// content, and our own bookkeeping of which playlist we are now reading, do not update in
+					// lockstep). All of that was inferring an answer the disc already gives us directly:
+					// BD_OVERLAY_FLUSH / BD_ARGB_OVERLAY_FLUSH carries a pts, "on video grid" -- the exact
+					// title time (same 90 kHz timebase as bdnav_tell_time()/bdnav_seek_time()) this content
+					// is authored to appear at. bdnav.dll now surfaces it as p.pts90k (API v8). Convert it to
+					// a target stream time via the same title<->stream mapping the anchors already maintain
+					// (AddAnchor()/GetTitlePos() do the same lookup the other direction), and let the existing
+					// position-exact ShowGateOpen() release it -- no seconds-ahead guess, no segment-identity
+					// comparison, just "has playback actually reached the point on the disc's own timeline
+					// this content belongs to". Seamless same-segment cases (KARA's own pop-up) resolve to a
+					// target at or before "now" and release instantly; a menu authored for the clip after an
+					// intro (A Chinese Ghost Story, Last Tango) resolves to a target still ahead, and waits
+					// for real playback to reach it.
+					REFERENCE_TIME rtShowTarget = -1;
+					bool bGotTarget = false;
+					if (p.pts90k >= 0) {
+						const REFERENCE_TIME targetTitle = (REFERENCE_TIME)(p.pts90k * 1000 / 9);
+						CAutoLock lockA(&m_csAnchor);
+						const Anchor* best = nullptr;
+						for (const auto& a : m_anchors) {
+							if (a.rt <= rtNow) {
+								best = &a;
+							}
+						}
+						if (!best && !m_anchors.empty()) {
+							best = &m_anchors.front();   // session just started: extrapolate from the earliest we know
+						}
+						if (best) {
+							rtShowTarget = best->rt + (targetTitle - best->title);
+							bGotTarget = true;
+						}
+					}
+					bool bHold;
+					if (bGotTarget) {
+						bHold = (rtShowTarget > rtNow + 400000) || m_bRebuildPending;   // 40 ms: ShowGateOpen's own tolerance
+					} else {
+						// no pts / no anchor yet to map it with (should not happen on a real FLUSH event;
+						// kept only as a safety net) -- fall back to the previous heuristic.
+						const bool bUnprompted = !lastInput || now - lastInput > 5000;
+						bHold = bUnprompted || m_bRebuildPending;
+					}
+					if (bHold) {
+						m_rtShowAt = rtShowTarget;   // may be overwritten below for the fallback path
+					}
 					if (m_traceBudget > 0) {
 						m_traceBudget--;
 						CString m;
-						m.Format(L"menu plane: appears, %s (since input %d ms, rebuild pending %d, stream time %.3f s, real paint seen %d)",
+						m.Format(L"menu plane: appears, %s (since input %d ms, rebuild pending %d, stream time %.3f s, ahead %.3f s, disc pts %I64d -> target %.3f s, got target %d)",
 							bHold ? L"held back for its data to play" : L"shown immediately",
-							lastInput ? (int)(now - lastInput) : -1, (int)m_bRebuildPending, GetStreamTime() / 1e7, (int)m_bRealPaintSeen.load());
+							lastInput ? (int)(now - lastInput) : -1, (int)m_bRebuildPending, rtNow / 1e7, aheadRT / 1e7,
+							p.pts90k, bGotTarget ? rtShowTarget / 1e7 : -1.0, (int)bGotTarget);
 						BDNavLog(m);
 					}
 					if (bHold) {
 						m_bShowGate = true;
 						m_dwGateTick = now;
-						m_rtShowAt = -1;
-						m_bShowMarkerReq = true;
+						// This is a pure last-resort safety net now, not the normal release path (that is
+						// ShowGateOpen()'s pts-target check: m_rtShowAt was set above from the disc's own
+						// BD_OVERLAY_FLUSH/BD_ARGB_OVERLAY_FLUSH timestamp, not a guess). A fixed, generous
+						// ceiling is used instead of estimating one from "how far ahead the data is": that
+						// estimate under-shot by design in a case that happened to also hit a brief
+						// read-ahead-buffer stall (Last Tango), releasing the menu early onto the wrong clip.
+						// Only a genuinely broken disc / mapping should ever reach this ceiling.
+						m_dwGateTimeoutMs = 45000;
+						if (!bGotTarget) {
+							// fallback path: no exact target available, nothing for ShowGateOpen's pts check to
+							// compare against -- arm the old marker-based mechanism instead (QueueMarker records
+							// the read position; ShowGateOpen releases once playback reaches it).
+							m_rtShowAt = -1;
+							m_bShowMarkerReq = true;
+						}
 					}
 				}
 				m_planeVisible = true;
@@ -1686,12 +1922,14 @@ bool CBDNavigator::ShowGateOpen()
 	if (!m_bShowGate) {
 		return true;
 	}
-	const bool timeout = ::GetTickCount() - m_dwGateTick > 4000;
+	const DWORD dwWaited = ::GetTickCount() - m_dwGateTick;
+	const bool timeout = dwWaited > m_dwGateTimeoutMs;
 	if (timeout || (m_rtShowAt >= 0 && GetStreamTime() + 400000 >= m_rtShowAt)) {
 		m_bShowGate = false;
-		if (m_bVerbose) {
+		if (m_bVerbose || timeout) {
 			CString m;
-			m.Format(L"menu shown %s (%u ms after it was drawn)", timeout ? L"(timeout)" : L"in sync with the video", ::GetTickCount() - m_dwGateTick);
+			m.Format(L"menu shown %s (%u ms after it was drawn, timeout budget was %u ms)",
+				timeout ? L"(timeout -- the picture never reached it)" : L"in sync with the video", dwWaited, m_dwGateTimeoutMs);
 			BDNavLog(m);
 		}
 		return true;
@@ -1784,7 +2022,7 @@ bool CBDNavigator::Mouse(int x, int y, int vw, int vh, bool bClick)
 	m_lastMouseY = py;
 
 	m_dwInputTick = ::GetTickCount();
-	const int r = lib.bdnav_mouse_select(m_nav, -1, px, py);
+	const int r = lib.bdnav_mouse_select(m_nav, NowPts(), px, py);
 	// diagnostics: a trail of hit-test TRANSITIONS as the mouse moves across the menu (not every
 	// move, only when the result changes) -- shows whether the disc ever reports a button anywhere
 	// in the submenu after a page change, without the 1-sample-every-5s blind spot of the separate
@@ -1805,7 +2043,7 @@ bool CBDNavigator::Mouse(int x, int y, int vw, int vh, bool bClick)
 		}
 		UserAction();
 		const uint32_t key = r > 0 ? BDNAV_KEY_MOUSE_ACTIVATE : BDNAV_KEY_ENTER;
-		const int r2 = lib.bdnav_user_input(m_nav, -1, key);
+		const int r2 = lib.bdnav_user_input(m_nav, NowPts(), key);
 		CString m;
 		m.Format(L"mouse click (%d,%d) BD-J select=%d -> %s %d", px, py, r, r > 0 ? L"activate" : L"ENTER", r2);
 		BDNavLog(m);
@@ -1823,7 +2061,7 @@ bool CBDNavigator::Mouse(int x, int y, int vw, int vh, bool bClick)
 		const uint32_t chBefore = lib.bdnav_get_current_chapter(m_nav);
 		if (r > 0) {
 			UserAction();
-			r2 = lib.bdnav_user_input(m_nav, -1, BDNAV_KEY_MOUSE_ACTIVATE);
+			r2 = lib.bdnav_user_input(m_nav, NowPts(), BDNAV_KEY_MOUSE_ACTIVATE);
 			// diagnostics: "night manager" style report -- select+activate both succeed but nothing
 			// visible follows for many clicks in a row. Normal activity like UO_MASK_CHANGED/IDLE is
 			// silenced in HandleEvent() as noise; open a short window where even those are logged, to
@@ -1862,7 +2100,7 @@ void CBDNavigator::Key(uint32_t key)
 			UserAction();   // keys that can start something (ENTER, numbers, colour keys)
 		}
 		m_dwInputTick = ::GetTickCount();
-		const int r = CBDNavLib::Get().bdnav_user_input(m_nav, -1, key);
+		const int r = CBDNavLib::Get().bdnav_user_input(m_nav, NowPts(), key);
 		CString m;
 		m.Format(L"user key %u -> %d", key, r);
 		BDNavLog(m);
@@ -1875,7 +2113,7 @@ void CBDNavigator::MenuCall()
 	CUILock lock(*this);
 	if (m_nav) {
 		UserAction();
-		const int r = CBDNavLib::Get().bdnav_menu_call(m_nav, -1);
+		const int r = CBDNavLib::Get().bdnav_menu_call(m_nav, NowPts());
 		BDNavLog(r ? L"user: top menu" : L"user: top menu refused by disc");
 		FlushLibLog();
 	}
@@ -1890,12 +2128,12 @@ void CBDNavigator::Popup()
 	UserAction();
 	auto& lib = CBDNavLib::Get();
 	if (m_popupAvail || m_bBDJTitle) {   // BD-J: the Xlet decides (no POPUP event)
-		const int r = lib.bdnav_user_input(m_nav, -1, BDNAV_KEY_POPUP);
+		const int r = lib.bdnav_user_input(m_nav, NowPts(), BDNAV_KEY_POPUP);
 		CString m;
 		m.Format(L"user: pop-up menu -> %d", r);
 		BDNavLog(m);
 	} else {
-		const int r = lib.bdnav_menu_call(m_nav, -1);
+		const int r = lib.bdnav_menu_call(m_nav, NowPts());
 		BDNavLog(r ? L"user: pop-up n/a -> top menu" : L"user: top menu refused by disc");
 	}
 	FlushLibLog();

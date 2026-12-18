@@ -1581,7 +1581,28 @@ void CAppSettings::LoadSettings(bool bForce/* = false*/)
 	}
 
 	// BDMenu edition defaults (applied once per settings store, also for settings carried over
-	// from an original MPC-BE install): info bar off, chapter marks on the seek bar on.
+	// from an original MPC-BE install). Versioned so a later BDMenu release can add one more
+	// default without re-touching items an earlier version already migrated (and without
+	// skipping the new one on a settings store that migrated an earlier version already):
+	//   v1 (2026-11-26): info bar off, chapter marks on the seek bar on.
+	//   v2 (2026-12-05): playback window auto-scales to the video's native resolution (100%).
+	//     BDMenu diagnostic -> fix (2026-12-05, KARA not auto-resizing to match resolution):
+	//     the engine's own default here is PLAYBACKWND_NONE (no auto window sizing at all) --
+	//     every BDMenu build run from builds\local during this project's testing has instead
+	//     shown auto-resize ON, but only because builds\local has no .ini and falls back to the
+	//     developer machine's HKCU\Software\MPC-BE registry, which still carries this setting
+	//     either from the original MPC-BE install it was never a fresh store for, or from a
+	//     manual toggle made during earlier testing -- never from this migration. A packaged
+	//     release (portable zip or installer) always starts from a deliberately blank store
+	//     (see make_release.cmd), so it only ever gets the engine default, never that carried-
+	//     over value: PLAYBACKWND_NONE, unchanged, in every BDMenu release shipped so far.
+	//   v3 (2026-12-09, WITHDRAWN 2026-12-10): moved left/right arrow onto previous/next chapter
+	//     in the GLOBAL key table and took them off the 5 s seek. Side effects found in review:
+	//     PageUp/PageDown lost their chapter binding (the commands were moved, not duplicated) and
+	//     ordinary files lost the arrow seek -- on a file without chapters the arrow even skipped
+	//     to the next playlist entry. The Blu-ray behaviour now lives in CMainFrame::BDNavKey().
+	//   v4 (2026-12-10): a store stamped 3 gets the four commands back on their engine defaults,
+	//     but only where they still sit exactly where v3 put them (a hand-made binding stays).
 	{
 		UINT nBDMenuDefaults = 0;
 		profile.ReadUInt(IDS_R_SETTINGS, L"BDMenuDefaults", nBDMenuDefaults);
@@ -1590,7 +1611,41 @@ void CAppSettings::LoadSettings(bool bForce/* = false*/)
 			fChapterMarker = true;
 			profile.WriteUInt(IDS_R_SETTINGS, IDS_RS_CONTROLSTATE, nCS);
 			profile.WriteBool(IDS_R_SETTINGS, IDS_RS_CHAPTER_MARKER, fChapterMarker);
-			profile.WriteUInt(IDS_R_SETTINGS, L"BDMenuDefaults", 1);
+		}
+		if (nBDMenuDefaults < 2) {
+			nPlaybackWindowMode = PLAYBACKWND_SCALEVIDEO;
+			nAutoScaleFactor    = 100;
+			profile.WriteInt(IDS_R_SETTINGS, IDS_RS_WINDOWMODEPLAYBACK, nPlaybackWindowMode);
+			profile.WriteInt(IDS_R_SETTINGS, IDS_RS_AUTOSCALEFACTOR, nAutoScaleFactor);
+		}
+		if (nBDMenuDefaults == 3) {
+			auto rebind = [this](WORD cmd, WORD from, WORD to) -> bool {
+				for (auto& wc : wmcmds) {
+					if (wc.cmd == cmd
+						&& !(wc.fVirt & (FCONTROL | FALT | FSHIFT))
+						&& wc.key == from) {
+						wc.key = to;
+						return true;
+					}
+				}
+				return false;
+			};
+			bool fKeyChanged = false;
+			fKeyChanged |= rebind(ID_NAVIGATE_SKIPFORWARD,  VK_RIGHT, VK_NEXT);
+			fKeyChanged |= rebind(ID_NAVIGATE_SKIPBACK,     VK_LEFT,  VK_PRIOR);
+			fKeyChanged |= rebind(ID_PLAY_SEEKFORWARDMED,  0, VK_RIGHT);
+			fKeyChanged |= rebind(ID_PLAY_SEEKBACKWARDMED, 0, VK_LEFT);
+			if (fKeyChanged) {
+				// hAccel was built right after the command list was read; rebuild it now
+				std::vector<ACCEL> accel(wmcmds.begin(), wmcmds.end());
+				if (hAccel) {
+					DestroyAcceleratorTable(hAccel);
+				}
+				hAccel = HandlerForCreateAcceleratorTable(accel);
+			}
+		}
+		if (nBDMenuDefaults < 4) {
+			profile.WriteUInt(IDS_R_SETTINGS, L"BDMenuDefaults", 4);
 		}
 	}
 

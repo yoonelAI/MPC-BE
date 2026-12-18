@@ -116,6 +116,16 @@ protected:
 	volatile LONGLONG m_rtBDNavLastOut = INVALID_TIME;  // BDMenu: latest stop time sent downstream
 	virtual void OnBDNavDelivered(REFERENCE_TIME rtVideo, REFERENCE_TIME rtMax) {}  // BDMenu: called by the output pins after each delivered packet
 	virtual void OnBDNavLog(LPCWSTR line) {}           // BDMenu: diagnostics -> bdnav.log
+	// BDMenu D-8 (2026-12-07): called from Stop() BEFORE CallWorker(CMD_EXIT) waits for the demux
+	// thread. A filter whose reader can block without producing data (Blu-ray navigation: a BD-J
+	// still menu may never yield another byte) must release that wait here, otherwise the worker
+	// never answers CMD_EXIT and the player cannot close.
+	virtual void OnStopping() {}
+	// BDMenu P-1: called from BDNavTimePacket() right after a real audio packet was re-timed and
+	// BEFORE it is delivered, so a filter that is currently injecting silence can top the fill up to
+	// exactly this packet's time stamp and restore the audio pin's original media type in time
+	// (m_mtnew is applied later in DeliverPacket()).
+	virtual void OnBDNavAudioPacket(DWORD pid, REFERENCE_TIME rt) {}
 	// BDMenu diagnostics: total bytes the navigation has produced so far (same counter the disc I/O
 	// stall log uses), so a subtitle-lag/jump log line can carry the identical MB figure and a human
 	// reading bdnav.log can line the two up without guessing from wall-clock proximity. -1 = unknown.
@@ -128,9 +138,27 @@ protected:
 	// (m_nBDNavEpochSeq, stored in each packet) and each epoch gets one offset for all tracks, so that
 	// the new clip continues right after the audio / video sent so far.
 	bool m_bBDNavTiming = false;
+	// BDMenu diagnostic (2026-12-06, user-approved): delivery timing for the 倩女幽魂 / 龙虎风云
+	// menu-entry freeze. "The reader had no data" and "the pin blocked on its decoder/renderer" look
+	// identical in the frame counter, so time both: how long QueuePacket() blocks, and how big the
+	// gap between two audio packets is. Logging only, no behaviour change.
+	DWORD m_dwBDNavAudioDeliverTick = 0;   // last time an audio packet was handed to a pin
+	int   m_nBDNavDeliverLogs = 0;         // budget: a broken run must not flood bdnav.log
 	volatile LONG m_nBDNavEpochSeq = 0;                 // epoch of the packets demuxed now
 	std::map<LONG, REFERENCE_TIME> m_BDNavEpochOff;     // epoch -> offset
 	REFERENCE_TIME m_rtBDNavAVEnd = INVALID_TIME;       // latest audio / video output time
+	// BDMenu D-9 fix (2026-12-09): each track's own end point, kept apart so a clip boundary no longer
+	// depends on which track happened to deliver the first packet of the new clip. The video end
+	// includes one frame (the picture stays on screen for its duration); the audio end is the last
+	// packet's end (its own frame length, when the demuxer provides one). Measured on Poor Things
+	// clip 5: video 26.193 s vs audio 26.187 s -- the old rule added a full frame to the audio's own
+	// start and left a 41.7 ms hole; taking the later end point leaves 6.2 ms.
+	REFERENCE_TIME m_rtBDNavVideoEnd = INVALID_TIME;    // last video packet start + one frame
+	REFERENCE_TIME m_rtBDNavAudioEnd = INVALID_TIME;    // last audio packet end
+	// BDMenu D-9 fix (2026-12-09): where the next clip starts -- the later of the two end points
+	// above. m_rtBDNavAVEnd keeps its original meaning (latest packet START, used by the subtitle lag
+	// diagnostic), so the subtitle numbers stay comparable with earlier sessions.
+	REFERENCE_TIME m_rtBDNavBoundaryEnd = INVALID_TIME;
 	std::map<DWORD, LONG> m_BDNavTrackSeq;              // diagnostics: epoch each track is in
 	// diagnostics: per-track continuity at clip boundaries (subtitle lengthening investigation).
 	// Tracks whether a track's own time stamps move backward or jump unusually far right after a

@@ -40,4 +40,11 @@ IBDNavSource : public IUnknown
 	STDMETHOD(SetDetecting)(BOOL bDetecting) PURE;
 	// the graph was stopped / seeked (stream time restarted): stream times so far move by rtDelta
 	STDMETHOD(ShiftStreamTime)(REFERENCE_TIME rtDelta) PURE;
+
+	// BDMenu D-8 (2026-12-07): the splitter is about to stop. The navigation's Read() waits for data
+	// that a BD-J still/menu may never produce, so without this the splitter's Stop() ->
+	// CallWorker(CMD_EXIT) would wait forever for a demux thread parked inside that wait.
+	// Implementations must make a pending Read() return E_FAIL promptly; the flag is cleared when
+	// the stream is started again.
+	STDMETHOD(AbortRead)() PURE;
 };

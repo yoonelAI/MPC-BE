@@ -731,6 +731,56 @@ bool IsCLSIDRegistered(const CLSID& clsid)
 	return fRet;
 }
 
+CStringW GetBundledMPCVRPath()
+{
+	WCHAR exe[MAX_PATH] = {};
+	if (!::GetModuleFileNameW(nullptr, exe, MAX_PATH)) {
+		return L"";
+	}
+	CStringW path(exe);
+	path.Truncate(path.ReverseFind(L'\\') + 1);
+#ifdef _WIN64
+	path += L"Filters\\MpcVideoRenderer64.ax";
+#else
+	path += L"Filters\\MpcVideoRenderer.ax";
+#endif
+	return ::PathFileExistsW(path) ? path : CStringW();
+}
+
+HRESULT CheckMPCVRAvailable()
+{
+	if (!GetBundledMPCVRPath().IsEmpty()) {
+		return S_OK;
+	}
+	return CheckFilterCLSID(CLSID_MPCVR);
+}
+
+HRESULT CreateMPCVRInstance(IUnknown* pUnkOuter, IUnknown** ppUnk)
+{
+	CheckPointer(ppUnk, E_POINTER);
+	*ppUnk = nullptr;
+
+	const CStringW path = GetBundledMPCVRPath();
+	if (!path.IsEmpty()) {
+		// kept loaded for the life of the process (a renderer can be re-created many times)
+		static HMODULE s_hMPCVR = nullptr;
+		if (!s_hMPCVR) {
+			s_hMPCVR = ::LoadLibraryExW(path, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+		}
+		typedef HRESULT (__stdcall* PDllGetClassObject)(REFCLSID, REFIID, LPVOID*);
+		PDllGetClassObject pfn = s_hMPCVR ? (PDllGetClassObject)::GetProcAddress(s_hMPCVR, "DllGetClassObject") : nullptr;
+		if (pfn) {
+			CComPtr<IClassFactory> pCF;
+			if (SUCCEEDED(pfn(CLSID_MPCVR, IID_IClassFactory, (void**)&pCF)) && pCF
+					&& SUCCEEDED(pCF->CreateInstance(pUnkOuter, IID_IUnknown, (void**)ppUnk)) && *ppUnk) {
+				return S_OK;
+			}
+		}
+		DLog(L"CreateMPCVRInstance() : bundled %s failed, trying the registered one", path.GetString());
+	}
+	return CoCreateInstance(CLSID_MPCVR, pUnkOuter, CLSCTX_INPROC_SERVER, IID_IUnknown, (void**)ppUnk);
+}
+
 HRESULT CheckFilterCLSID(const CLSID& clsid)
 {
 	LPOLESTR pStr = nullptr;

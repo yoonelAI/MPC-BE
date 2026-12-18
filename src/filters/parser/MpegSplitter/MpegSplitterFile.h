@@ -27,6 +27,13 @@
 
 #define NO_SUBTITLE_PID  WORD_MAX // Fake PID use for the "No subtitle" entry
 #define NO_SUBTITLE_NAME L"No subtitle"
+// BDMenu: fake PID for the silent placeholder audio stream (see AddPlaceholderAudioStream()).
+// MUST differ from NO_SUBTITLE_PID: CBaseSplitterFilter::m_pPinMap (GetOutputPin/AddOutputPin) is
+// keyed by this DWORD across ALL stream types (audio/video/subpic) in one shared map, so the audio
+// and subtitle placeholders colliding on the same fake PID make GetOutputPin(activeAudio) return the
+// subtitle pin's entry instead -- confirmed in bdnav.log on 倩女幽魂: the audio switch's QueryAccept
+// target resolved to "TextPassThru..." (a subtitle-only filter), never a real audio pin.
+#define NO_AUDIO_PID     (WORD_MAX - 1)
 
 #define ISVALIDPID(pid)  (pid >= 0x1 && pid < 0x1fff)
 
@@ -261,6 +268,10 @@ public:
 		BYTE pesid = 0;
 		BYTE ps1id = 0;
 
+		// BDMenu: true for the synthetic silent audio stream added by AddPlaceholderAudioStream()
+		// when a BD navigation clip has no real audio; never shown in the audio track menu
+		bool bPlaceholder = false;
+
 		WORD tlxPage = 0;
 
 		ISO_639_codes iso_639_codes = {};
@@ -326,6 +337,8 @@ public:
 	bool BDNavDetectStreams(const std::vector<WORD>& pids, const __int64 start, const __int64 stop, const bool bReset);
 	DWORD AddStream(const WORD pid, BYTE pesid, const BYTE ext_id, const DWORD len, const BOOL bAddStream = TRUE);
 	void  AddHdmvPGStream(const WORD pid, LPCSTR language_code);
+	// BDMenu: inserts (or re-inserts) the silent placeholder audio stream; see CheckFormatChange()
+	void  AddPlaceholderAudioStream();
 	CMpegSplitterFile::CStreamList* GetMasterStream();
 	bool IsHdmv() {
 		return m_ClipInfo.IsHdmv();

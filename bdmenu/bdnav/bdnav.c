@@ -105,6 +105,7 @@ typedef struct {
 	int       ax0, ay0, ax1, ay1;   /* changes since the last flush (inclusive; ax1 < ax0 = none) */
 	int       dx0, dy0, dx1, dy1;   /* flushed changes not yet seen by the host (cleared by unlock) */
 	int       argb;                 /* 1 = BD-J ARGB plane */
+	int64_t   pts;                  /* v8: title time (90 kHz) of the last FLUSH (bd_overlay_s/bd_argb_overlay_s.pts) */
 } PLANE;
 
 struct bdnav_s {
@@ -282,6 +283,7 @@ static void overlay_cb(void* handle, const BD_OVERLAY* const ov)
 		pl->hidden = 0;
 		if (pl->px) plane_bbox(pl);
 		plane_flush(pl);
+		pl->pts = ov->pts;
 		pl->version++;
 		reason = BDNAV_OV_FLUSH;
 		break;
@@ -343,6 +345,7 @@ static void argb_overlay_cb(void* handle, const BD_ARGB_OVERLAY* const ov)
 		pl->hidden = 0;
 		if (pl->px) plane_bbox(pl);
 		plane_flush(pl);
+		pl->pts = ov->pts;
 		pl->version++;
 		reason = BDNAV_OV_FLUSH;
 		break;
@@ -801,6 +804,7 @@ BDNAV_EXPORT int bdnav_lock_plane(BDNAV* nav, int plane, BDNAV_PLANE* out)
 	out->dx0 = pl->dx0; out->dy0 = pl->dy0; out->dx1 = pl->dx1; out->dy1 = pl->dy1;
 	if (out->dx1 < out->dx0) { out->dx0 = out->dy0 = 0; out->dx1 = out->dy1 = -1; }
 	out->argb_source = pl->argb;
+	out->pts90k = pl->pts;
 	return 1;
 }
 

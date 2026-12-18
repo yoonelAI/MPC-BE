@@ -1335,8 +1335,16 @@ public:
 	bool m_bBDNavSkip = false;
 	uint32_t m_nBDNavChapGen = 0;
 	bool m_bBDNavKeepSession = false;
+	bool m_bBDNavPreZoom = false;   // BDMenu D-13: ZoomVideoWindow() before any graph (assumed 16:9)
 	DWORD m_dwBDNavRebuildTick = 0;
 	DWORD m_dwBDNavRebuildDeadline = 0;
+	// BDMenu diagnostic (倩女幽魂 freeze, 2026-12-04): is the picture actually advancing (IQualProp
+	// frame-drawn count, independent of our own PTS/read-ahead bookkeeping) while a backlog is held
+	// back? Settles "is this really frozen" vs "just a conservative internal accounting that doesn't
+	// affect what's on screen" -- the two look identical from the splitter/reader side alone.
+	DWORD m_dwBDNavStallLogTick = 0;
+	int   m_nBDNavStallDrawnLast = -1;
+	int   m_nBDNavStallTraceBudget = 0;
 	void BDNavRebuild();
 	void BDNavAfterOpen();
 	void BDNavSyncSubtitle();
