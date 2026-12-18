@@ -1,7 +1,87 @@
 # MPC-BE BDMenu 项目移交文档
 
+## 2026-12-18 文件整理与归档（P6 已发布）
+
+- P6 发布：`release\MPC-BE.1.9.3-BDMenu-P6.x64-portable.zip`、`release\MPC-BE.1.9.3-BDMenu-P6.x64-setup.exe`；源码提交 `34271c5`（移植工作区 2026-12-06-16-53-46 的修复并入 bdmenu-qw），含 P-1、D-2/D-4、D-8、C2、D-9、D-10、D-11、D-12（按时间戳切轨 + UAF 修复 + H7 静音包保护）、H1~H7、D-13（开盘按 16:9 预置窗口 + 封面清黑/重建刷黑/logo 屏蔽）、绿色版随包 MPC Video Renderer。12-18 全盘回归通过（无崩溃、无真实卡死；正片 ←/→ 跳章节、D-13 预置窗口、H5 re-arm 均已实测确认）。
+- 归档到 `docs\worklog\`：工作日志 `2026-12-06.md` ~ `2026-12-10.md`（5 份，原样）；`docs\worklog\evidence\`：D-9 测量与修复前后日志 4 份（`bdnav.d9_before_fix.log` / `bdnav.d9_measure.log` / `bdnav.d9_underrun.log` / `bdnav.d9_gap6ms.log`）、切音轨切换器修复前日志 1 份（`bdnav.pre_switcher_fix.log`）、含 12-09 22:06 切音轨后 25.8 s 无声原始记录（`underrun ended after 25828 ms`）的 `bdnav.old.log`。11 份文件逐文件 MD5 校验通过。
+- 旧工作区 `E:\AI\2026-12-06-16-53-46`（7.5 GB）已整体移入回收站：源码已全部移植（33 个改动文件中 32 个与 `34271c5` MD5 一致，唯一差异 `docs\BDMENU_HANDOVER.md` 为本项目较新版本）；`work\repo`、`work\builds`、各备份目录、调试转储、工具脚本一并回收；回收前停止残留的旧构建守护进程（`work\tools\build_agent_v3.cmd` 轮询循环）。
+- 本项目其余目录（`backup_20261213_preport`、`tmp`、`src`、`upstream`、`builds` 各阶段、`builds\logs_archive`、`release` 旧版本）按要求保留未动。
+
+## 2026-12-13 01:00 移植：工作区 E:\AI\2026-12-06-16-53-46\work 的修复并入本项目（bdmenu-qw）
+
+- 移植前备份：`backup_20261213_preport\`（28 个源文件 + tools\make_release.cmd 的移植前版本）。本项目这 28 个文件自 12-06 分叉后未改动，整文件覆盖，逐文件 MD5 与工作区一致。`docs\BDMENU_HANDOVER.md` 未覆盖。
+- 编译：00:55:02 → 00:57:59 main build_ok，0 error；部署 `builds\local\mpc-be64.exe` MD5 `fbe34e580dfe09d72b085fdcb45e0663`（与 repo\_bin 一致）。另放 `builds\local\Filters\MpcVideoRenderer64.ax`。
+- 包含的修复（详情见本项目 `docs\P1阶段总结与遗留问题分析.md`、`docs\P1方案_补静音_设计.md`、`docs\纵横四海片头快进_验证报告.md`；原工作区 `E:\AI\2026-12-06-16-53-46` 已归档，这三份是从那里搬过来的）：
+  P-1 无音轨片段补静音（纵横四海片头）；D-2/D-4（KARA 菜单 0.998 s）；D-8 BD-J 静止菜单关闭卡死（AbortRead）；C2 时钟看门狗；D-9 片头顿音（输出固定混音格式、边界取 max、切换器同输入跳过 flush）；D-10 seek 冻结（NewSegment 重基准）；D-11 进度条在光盘 OSD 上保留；D-12 切音轨按时间戳 + UAF 修复 + flush 丢格式补发；H1~H7 隐患修复（←/→ 只在蓝光正片跳章节、渲染器诊断仅导航模式、补静音恢复类型、停止→播放清 D-8 标志等）；D-13 英雄本色重建闪小窗口（开盘先按 16:9 定窗口大小 + 封面清黑/重建刷黑/logo 屏蔽）；绿色版自带 MPC Video Renderer（Filters\ 直接加载，保证 HDR，make_release.cmd 已改）。
+- 待做：在本项目 builds\local 跑一次全盘回归；日志轮转为 3 代；H.264↔HEVC 不重建（D-13 治本，另立项）。
+- 注意：本项目 builds\local 没有 ini，仍读写 HKCU\Software\MPC-BE，与其他 build 共用设置（快捷键曾因此被改，见工作区 12-09 记录）。
+
+
+## 可怜的东西新发现两个问题：关闭播放器卡死（已确认根因）+ 片头searchlight处音频单次卡一下（2026-12-07 21:0x，纯日志/代码核对，未写代码）
+
+用户复测背景：之前测可怜的东西菜单交互时从未在"片头→语言选择静止菜单"这一步就直接关闭播放器（都是等进主菜单再关），今天用户因观察到片头尾部声音卡一下而提前在语言菜单处关闭，意外暴露了一个从未被测过的隐藏 bug。今天还重新下载了一份光盘文件（`C:\Users\Vesper Hao Long\Downloads\2023.可怜的东西.Poor Things.iso`）排除文件损坏，本机改造的mpv（模拟蓝光机播放顺序）播该盘片头不卡声音。**两个问题在其他agent的旧版本和我们自己的P4/P5上都能复现**，说明是项目素来就存在的潜藏缺口，与最近P-1/补静音等改动无关。
+
+### 问题A：在"片头后的语言选择"静止菜单处关闭播放器，每次都卡死（已确认根因）
+
+**日志证据**（`builds\local\bdnav.log`，连续3次打开该盘均复现，18:02/18:31/20:56三个会话）：三次都是`event STILL 0 (read 0.0 MB)`（片头开始）→ 约24秒后`event STILL 0 (read 104.9 MB)`紧接`event MENU 1 (read 105.0 MB)`（进入语言选择的无限静止交互菜单，background视频继续播）。第一次会话之后24分钟，下次启动时触发`previous session did not end normally -> menus disabled`（崩溃锁）；第二、第三次会话同样走到进菜单后，日志在某一行`stall check`（视频帧计数还在正常+12/+13增加，并未冻结）之后彻底断掉，**之后整个文件到末尾全是被2026-12-07 00:4x诊断过的那条libbluray库内部裸打直排消息`_update_time_psr(): timestamp before clip start`（无我们自己的时间戳前缀，不记入BDNavLog()，不受详细日志开关控制），没有任何后续结构化日志**——这就是"关闭播放器时卡死"的直接证据，卡住的时机恰好是进菜单之后、用户点关闭那一刻。
+
+**根因已在源码层面找到，且和历史注释对得上**：
+- `BDNavReader.cpp::CBDNavStream::Read()`当请求的数据还没被读到时，进入轮询等待：`while (!m_bEndOfStream && !m_bSegmentEnd && m_len < m_SizeComplete && !m_EventComplete.Wait(5));`——**这个循环的唯二退出条件是`m_bEndOfStream`或`m_bSegmentEnd`**，无任何"请求停止/被外部取消"的第三条件。在语言选择这类**无限STILL**场景下，光盘本身永远不会再产生新TS数据（`ReadTS()`只会不断`Sleep(10)`），`m_len`永远不会追上`m_SizeComplete`，这个等待就永远不会自然结束。
+- 关闭播放器时，`BaseSplitter.cpp::CBaseSplitterFilter::Stop()`执行`DeliverBeginFlush(); CallWorker(CMD_EXIT); DeliverEndFlush();`——`CallWorker()`是**同步阻塞调用**，会一直等到解复用工作线程回复。但解复用线程此刻正深陷在上述`Read()`的轮询等待中，它自己根本没机会回到`CheckRequest()`去发现CMD_EXIT。`DeliverBeginFlush()`只会把flush信号传给下游pin，**并不会自动让我们这个自定义`Read()`里的等待循环解锁**。于是：主线程等`CallWorker(CMD_EXIT)` → 解复用线程在`Read()`里等数据 → 数据永远不会来（STILL） → 两边互等，整个关闭流程永远走不完。
+- 这与P2-2那个已修复的死锁（`TruncateUnread()`里"NOTE: no m_csLock here ... deadlock (P2-2, Poor Things)"那条注释）**是同一家族、但不是同一个闸门**：那次是lock争用导致的死锁，已通过不在`TruncateUnread()`里拿`m_csLock`解决；这次是`Read()`的等待循环根本没有可被外部触发的"请求允许退出"入口，属于同一家族里还没被堵住的另一个洞。之前没测到过这个洞，是因为以前所有测试都是先点按钮/跳转再关，从来没在"背景视频还在跑、但分离器读取线程已在无限STILL里等数据"这个精确状态下点过关闭。
+
+**候选修复方向（仅是思路，未实现、未验证）**：给`CBDNavStream`加一个独立于`m_bEndOfStream`/`m_bSegmentEnd`的"请求停止"原子标志，在`CBaseSplitterFilter::Stop()`调`CallWorker(CMD_EXIT)`之前（或在`DeliverBeginFlush()`那一步）先把它置上，`Read()`的轮询条件里加上这个标志即可立即`return E_FAIL`解锁。注意这个标志需要是全局/跨对象可见的（主线程和解复用线程不是同一个对象调用），且要确认这样提前返回`E_FAIL`不会在正常关闭流程里被误读成异常。**下一轮建议先加诊断日志验证这个因果链，不要直接按这个思路写正式修复**——本项目历史上已多次出过"理论说得通但证据核对后被推翻"，这类涉及线程/锁的问题更不能免检。
+
+### 问题B：片头searchlight最后画面处，音频单次卡一下（每次同一位置），画面不卡
+
+**日志证据**（同一会话，片头→菜单边界处）：`title time 0.0 s, read 105.1 MB`（进入菜单背景片段）的同一时刻，日志打印`splitter: clip change applied in the running graph (0 ms): audio decoder switched to Audio - English, HDMV LPCM, 48.0 kHz, 2.0 chn, 16 bit, 1536 kbit/s (1100); 2 audio / 0 PG streams`——**音频解码器在这一刻从片头的DTS-HD MA 24bit/5.1整个切换成菜单的HDMV LPCM 16bit/2.0**，前后左右的`stall check`都显示视频帧数正常+12/+13无停顿，与用户"画面不卡、声音卡一下"的描述在时间点和表现形式上完全对得上。
+
+**判断**：这是和倩女幽魂/龙虎风云"进菜单后卡一下"同一类问题的镜像——那边是音频图参考时钟（DirectSound）在clip边界做格式切换时拖住了视频渲染节奏，换成MPC Audio Renderer后消失；这边因为2.0ch/16bit和5.1ch/24bit差异极大（不是采样率类微调），切换本身的启动/重连成本被音频渲染器直接听见了（表现为音频而非视频卡一下，因为这次是MPC Audio Renderer、视频渲染节奏不跑图参考时钟本身不受影响）。mpv表现正常是因为它根本没有DirectShow这种"整条图重建换解码器"的开销，其解码器重初始化只是轻量的FFmpeg内部上下文切换（与本项目mpv/PotPlayer架构对比那轮的结论一致）。
+
+**诚实标注：未做 A/B 排除实验（比如暂时把音频渲染器换回系统默认复测是否仍卡，或确认是否和音频渲染器无关），因此这个判断目前是高信心推断，不是已验证结论**。修复价值较低（单次短暂嗝音，非卡死/非冻结），和问题A相比优先级较低。若未来要根治，批量解决方案与 KARA/倩女幽魂类问题共享：不要单盘特修。
+
+### 二次更正（2026-12-07 23:3x，用户直接实测反馈）：D-9 确认是渲染器相关，不是独立于渲染器的纯解码器重连问题
+
+**用户原话**：探照灯片头末尾，画面不卡、声音顿一下，**换成 DirectSound 就消失**，明显是渲染器问题；但换不换渲染器，"进度条"都有问题。
+
+**核实（日志，`MPC-BE-BDMenu\builds\local\bdnav.log`，含S1修复后最新构建）**：
+- 22:54:39 会话用 `graph: MPC Audio Renderer`；23:04:30 会话切到 `graph: Default DirectSound Device`（用户实测时切换生效，已核对该行确实出现）。
+- 用 DirectSound 的 23:04:53 会话，在同一 searchlight 片头→菜单切换点（`event END_OF_TITLE` → `PLAYLIST 1355 format change`），切换前后的 `stall check` 显示帧数连续 `+12`，**没有** `NOT ADVANCING`——与 MPC Audio Renderer 会话（20:57:24）当时记录的"帧数连续、无停顿"表面上看起来相似，但用户这次是**亲耳听到顿音消失**，这是日志无法反向验证、只能不矛盾的那种证据。
+- **本轮之前（15.7节）把 D-9 归类为"与选哪个渲染器无关的纯解码器重连代价"是不完整的**——此前只验证了"mpv 无此现象"，从未真正拿 DirectSound 复测过 D-9，是用一次 mpv 对比就下了"独立于我们两个渲染器"的结论，犯了和历史上"单次测试下结论"同样的错。
+
+**更正后的理解**：D-9（片头格式切换顿音）与 D-3/D-10 本质上是**同一组"把音频渲染器时钟当图参考时钟"问题家族的第三种表现**——MPC Audio Renderer 下解码器重连的短暂空窗被它自己的时钟机制放大成可闻顿音；DirectSound 下同样的重连空窗被其约1秒的预填充缓冲"天然吞掉"，所以听不出来。三者（D-3 卡片头、D-9 顿音、D-10 卡正片）共享同一个根源，只是在不同场景下以不同严重程度（卡住/顿一下/冻结）表现出来。
+
+**用户第二句"换不换进度条都有问题"的核实**：这里指的是**进度条/章节锚点短暂消失再重新出现**这个较轻的现象（15.8.6 节已有 A/B 证据：P5 archived 版本在两个渲染器下都会复现"点进度条后锚点消失数秒再现"），**不是** D-10 那种彻底冻结、`reading has waited for playback` 反复刷屏的严重冻结（该严重冻结目前证据只在 MPC Audio Renderer 下出现）。23:04-23:06 用户用 DirectSound 做的多次 seek 测试里，日志里出现的都是单次、孤立的 `+0 NOT ADVANCING`（下一行立刻恢复推进，不是连续两次+0），按本项目自己定的判定标准（连续两次+0才算真冻结），**这次 DirectSound 测试没有复现 D-10 的严重冻结**，只有"锚点消失重现"这个两边都有、且 15.8 节已判定为"正常重新定位行为、非 bug"的轻微现象。
+
+**结论**：
+1. D-9 需要补一次正式的 A/B 对照（MPC Audio Renderer vs DirectSound，同一盘同一位置），而不是停留在"用户单次主观听感"——但用户这次的实测方向明显可信，建议直接把 D-9 的根因判断从"与渲染器无关"改为"与 D-3/D-10 同源，渲染器相关"。
+2. "进度条消失重现"（轻微，两边都有，非bug）与"正片 seek 后彻底冻结"（严重，只在 MPC Audio Renderer 下出现）要继续分开记录，不要混为一谈——这正是 15.8.6→15.8.11 节已经做的区分，用户这次的反馈与该区分一致，不是新矛盾。
+3. 不建议再单独为 D-9 开一条修复路径——它和 D-3/D-10 共享根因（图参考时钟选型），C1/C2 方案一旦落地，D-9 的顿音大概率会随之消失，应等 C2 验证后一并复测，不要在 C2 之前单独为 D-9 立项。
+
+### 重要更正（2026-12-07 22:1x，用户质疑后核实）：此前"项目素来潜藏、与最近改动无关"的归因有误，真正怀疑方向应是"MPC Audio Renderer切换的副作用"
+
+**用户提出关键质疑**：之前为修倩女幽魂/龙虎风云卡顿，把音频渲染器从系统DirectSound手动切换成了MPC Audio Renderer；用户此前多次测试过可怜的东西，确定没有这个音频卡一下的现象。
+
+**日志逐条核实，质疑成立**：同一份`bdnav.log`里，2026-12-06 21:25测纵横四海时渲染器还是`graph: Default DirectSound Device`；而2026-12-07今天测可怜的东西的三次会话（18:02、18:31、20:56）**全部显示`graph: MPC Audio Renderer`**。渲染器切换发生在这两个时间点之间（与此前记录的"12-06 23点多决定切换"吻合）。**也就是说，本轮暴露问题B的三次测试，全都是在渲染器切换之后做的**，手头完全没有"切换前测可怜的东西"的日志可比对——但用户的记忆就是这个缺失的对照组。
+
+**结论更正**：之前写"在其他agent旧版本和P4/P5上都能复现，说明是项目素来潜藏的缺口"这个归因是误导性的——那几次"复现"测试同样是在渲染器已切换到MPC Audio Renderer的状态下进行的（该设置写在`HKCU\Software\MPC-BE`注册表里，不区分exe版本，所有本机build共享），并不能证明这是老版本本来就有的bug。真正能区分"老毛病"与"渲染器切换副作用"的证据，恰恰是用户记忆中的"切换前测了很多次没卡"。
+
+**机制上也完全说得通**：DirectSound启动/重连需预填充约1秒缓冲区，这个大缓冲天然会把片头→菜单切换瞬间（DTS-HD MA 24bit/5.1 → HDMV LPCM 16bit/2.0）那一下解码器重连开销盖住听不出来；MPC Audio Renderer缓冲区仅约50ms，同样的重连开销直接暴露成可闻嗝音。这与倩女幽魂/龙虎风云那边的方向正好相反（那边大缓冲卡视频，换小缓冲渲染器修好；这边小缓冲把本来被大缓冲盖住的音频重连声暴露出来），但根子是同一个改动——换了缓冲区大小不同的渲染器。
+
+**新判定**：问题B大概率不是"项目素来就有的潜藏缺口"，而是**为修D-3（倩女幽魂/龙虎风云）切换音频渲染器这个改动本身带来的副作用**，只是因为可怜的东西此前从未在切换后被完整测过片头到菜单这一段，才在今天暴露。
+
+**验证方法（待执行，尚未做）**：在设置里把音频渲染器临时切回`Default DirectSound Device`（零代码、可逆），复测可怜的东西片头→语言菜单同一位置，确认嗝音是否消失。若消失，问题B的根因板上钉钉是渲染器切换副作用，需要重新权衡"D-3用MPC Audio Renderer修"这个方案是否要保留、或找别的办法让这类大幅度声道/位深切换在MPC Audio Renderer下也不出声。若复测后依然卡，则说明和渲染器无关，需另找原因。
+
+**问题A（关闭卡死）的结论不受此次更正影响**——那是`Read()`等待循环和`Stop()`同步调用互锁的纯线程/同步问题，与音频渲染器选择无关。
+
+### 回归与影响范围
+- 问题A（卡死）的修复需要在`BDNavReader.cpp`/`BaseSplitter.cpp`这两个所有光盘共用的文件里动，属于高风险区，必须回归所有已测盘；且因为是"关闭时"才触发，回归需要每张盘都走一遍"进入主菜单后直接关闭播放器"，这个测试点之前从没被覆盖过，建议以后固化进回归测试清单。
+- 问题B（音频卡一下）不单独是Poor Things的问题，凡是片头结尾音频格式与菜单背景音频格式不一致的盘（通道数/位深相差较大时）都可能纯音频卡一下，回归时应留意其他BD-J盘（奥德赛、奥德赛类型）是否也有类似现象。
+
+### 本轮未改任何代码，纯日志+源码比对得出上述结论；两个问题均已在测试盘（Poor Things，前所未测的问题片区）上实测复现3次，前后一致
+
 > 每轮开发后更新本文件（顶部"当前状态"和末尾"开发记录"）。换 agent / 换对话时先读这里。
-> 最后更新：2026-11-26 00:45（Asia/Shanghai） 版本 **P1.4（已发布：已打包、已推送 c897005）**　下一步：P2 BD-J
+> 最后更新：2026-12-18 18:35（Asia/Shanghai） 版本 **P6（已发布：已打包、已推送 34271c5）**
 > 11-26 01:30 新对话接手：远端最新提交为 f57fe87（仅交接文档）；P2 BD-J 方案草案见 `docs\P2_BDJ_PLAN.md`（待用户批准）。
 > 11-26 01:50 用户批准 P2，从 P2-0 验证开始。发现：deps\bdlibs 的静态 bluray.lib 1.5.1 **已含 BD-J 本地代码**（JNI、Java 9+ --patch-module、JAVA_HOME/LIBBLURAY_CP 查找），只缺 jar 和 JRE。
 > 新增：`repo\.github\workflows\bdj.yml`（ubuntu 编 libbluray-j2se/awt jar，JDK17/21 两份，发布到 release `bdj-1.5.1`）、`repo\bdmenu\tools\bdjprobe.c`（BD-J 验证工具）、`tools\bdj_deps.cmd`（下载 jar + Temurin JRE 21/17 到 deps\bdj）、`tools\bdj_probe.cmd`（编译并跑 4 组配置，输出 builds\bdjprobe）；代理新增命令 `bdjdeps`、`probe`（改了 build_agent.cmd，需用户重开代理）。
