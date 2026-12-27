@@ -55,6 +55,7 @@
 #define TIMER_BDNAV_REPAINT 0xBD11
 #define TIMER_BDREMOTE 0xBD12
 #define TIMER_BDJLOADING 0xBD13
+#define TIMER_BDNAV_CURTAIN 0xBD15
 
 #include <ExtLib/BaseClasses/mtype.h>
 #include <Mpconfig.h>
@@ -1022,6 +1023,11 @@ int CMainFrame::OnCreate(LPCREATESTRUCT lpCreateStruct)
 
 void CMainFrame::OnDestroy()
 {
+	if (m_hBDNavCurtain) {
+		::DestroyWindow(m_hBDNavCurtain);
+		m_hBDNavCurtain = nullptr;
+	}
+
 	WTSUnRegisterSessionNotification();
 
 	ShowTrayIcon(false);
@@ -2587,6 +2593,11 @@ void CMainFrame::OnTimer(UINT_PTR nIDEvent)
 		if (m_bBDNavActive && m_pCAP && m_eMediaLoadState == MLS_LOADED && CBDNavigator::Get().IsRenderPending()) {
 			m_pCAP->Paint(false);
 		}
+		return;
+	}
+	if (nIDEvent == TIMER_BDNAV_CURTAIN) {
+		KillTimer(TIMER_BDNAV_CURTAIN);
+		ShowBDNavCurtain(false);
 		return;
 	}
 	if (nIDEvent == TIMER_BDNAV_REBUILD) {
@@ -4785,6 +4796,11 @@ void CMainFrame::OnFilePostOpenMedia(std::unique_ptr<OpenMediaData>& pOMD)
 		// to see exactly how far nav ran ahead while this graph was being built.
 		BDNavLog(L"player: MLS_LOADED (graph built, about to run / present the first frame), nav now at "
 			+ CBDNavigator::Get().DescribeNavPosition());
+		// BDMenu D-13 (2026-12-27): only armed when BDNavRebuild() actually raised the curtain -- the
+		// first disc open never shows it, so this is a no-op there.
+		if (m_bBDNavCurtainShown) {
+			SetTimer(TIMER_BDNAV_CURTAIN, 300, nullptr);
+		}
 	}
 	SetLoadState(MLS_LOADED);
 
@@ -15197,6 +15213,8 @@ void CMainFrame::CloseMediaPrivate()
 	m_bBDNavActive = false;
 	m_bBDNavMenuShown = false;
 	if (!m_bBDNavKeepSession) {
+		KillTimer(TIMER_BDNAV_CURTAIN);
+		ShowBDNavCurtain(false);   // D-13: a real close, not a rebuild's internal CloseMedia -- drop it
 		KillTimer(TIMER_BDREMOTE);
 		BDRemoteHide();   // graph rebuild: the panel stays
 	}
@@ -21628,12 +21646,21 @@ BOOL CMainFrame::OpenBDNav(const CString& path, BOOL bAddRecent)
 		return FALSE;
 	}
 
-	// BDMenu D-13 (2026-12-13, A Better Tomorrow): give the window its final 16:9 size now, before the
-	// cover and the first graph. It used to stay at the default size until MLS_LOADED and then grow;
-	// MPC Video Renderer kept a picture of that small "opening" window and showed it centred in the
-	// video area at the first format-change rebuild (user photo). Opening maximized never grew the
-	// window and never flashed, nor did EVR-CP -- so the window must not grow after the first graph.
-	{
+	// BDMenu D-13 (2026-12-27): bdnav_nocurtain.txt in the data dir disables the rebuild curtain -- for
+	// whoever is testing P7's in-band video switch and needs "did it flash" back as a by-eye signal for
+	// "did it rebuild" instead of grepping bdnav.log. Recomputed per disc open so dropping/removing the
+	// marker takes effect on the next open, no restart needed.
+	m_bBDNavCurtainEnabled = !::PathFileExistsW(BDNavGetDataDir() + L"\\bdnav_nocurtain.txt");
+
+	// BDMenu D-13 (2026-12-13, A Better Tomorrow) -- SUPERSEDED (2026-12-27) by the rebuild curtain
+	// (see ShowBDNavCurtain() below): the curtain fixes the same flash without forcing the window to
+	// its final size before the first graph even exists, so the disc now opens at MPC-BE's normal
+	// default size like upstream. Left disabled on purpose, not as a pending P7 test state -- do not
+	// re-enable unless the curtain itself is later disabled/removed. Kept, not deleted, in case a
+	// window-manager/compositor combination turns up where the popup curtain cannot be placed in time
+	// and the pre-size fallback is needed again.
+	static const bool kBDNavPreZoomEnabled = false;
+	if (kBDNavPreZoomEnabled) {
 		const auto& s = AfxGetAppSettings();
 		WINDOWPLACEMENT wp = { sizeof(wp) };
 		GetWindowPlacement(&wp);
@@ -21807,6 +21834,54 @@ void CMainFrame::BDNavSyncSubtitle()
 	m_nBDNavSubSynced = BDNavPlayerSubState();
 }
 
+// BDMenu D-13 (2026-12-27): curtain window class, registered once on first use.
+static ATOM RegisterBDNavCurtainClass()
+{
+	static ATOM atom = 0;
+	if (!atom) {
+		WNDCLASSW wc = {};
+		wc.lpfnWndProc   = DefWindowProcW;
+		wc.hInstance     = AfxGetInstanceHandle();
+		wc.hbrBackground = (HBRUSH)::CreateSolidBrush(RGB(0, 0, 0));
+		wc.lpszClassName = L"BDNavCurtain";
+		atom = ::RegisterClassW(&wc);
+	}
+	return atom;
+}
+
+void CMainFrame::ShowBDNavCurtain(bool show)
+{
+	if (show) {
+		if (!m_bBDNavCurtainEnabled || IsIconic() || IsD3DFullScreenMode() || !IsWindowVisible() || !m_wndView.GetSafeHwnd()) {
+			return;
+		}
+		if (!m_hBDNavCurtain) {
+			RegisterBDNavCurtainClass();
+			// owned by the main frame: always on top of it, never in the taskbar / Alt+Tab, never steals focus
+			m_hBDNavCurtain = ::CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"BDNavCurtain", nullptr,
+				WS_POPUP, 0, 0, 0, 0, m_hWnd, nullptr, AfxGetInstanceHandle(), nullptr);
+			if (!m_hBDNavCurtain) {
+				return;
+			}
+		}
+		CRect rc;
+		m_wndView.GetClientRect(&rc);
+		m_wndView.ClientToScreen(&rc);
+		::SetWindowPos(m_hBDNavCurtain, HWND_TOP, rc.left, rc.top, rc.Width(), rc.Height(), SWP_NOACTIVATE);
+		::ShowWindow(m_hBDNavCurtain, SW_SHOWNOACTIVATE);
+		m_bBDNavCurtainShown = true;
+		CString m;
+		m.Format(L"window: curtain shown during rebuild (%d,%d %dx%d)", rc.left, rc.top, rc.Width(), rc.Height());
+		BDNavLog(m);
+	} else if (m_bBDNavCurtainShown) {
+		if (m_hBDNavCurtain) {
+			::ShowWindow(m_hBDNavCurtain, SW_HIDE);
+		}
+		m_bBDNavCurtainShown = false;
+		BDNavLog(L"window: curtain removed");
+	}
+}
+
 void CMainFrame::BDNavRebuild()
 {
 	auto& nav = CBDNavigator::Get();
@@ -21816,6 +21891,11 @@ void CMainFrame::BDNavRebuild()
 	BDNavLog(L"stream format changed -> rebuilding the playback graph");
 	m_nBDNavAudioSynced = kBDNavUnknown;
 	m_nBDNavSubSynced = kBDNavUnknown;
+
+	// BDMenu D-13 (2026-12-27): cover the view before the old graph is torn down, not after -- the
+	// artifact this replaces (a stray frame of leftover renderer content) appears within the same
+	// tick as CloseMedia(TRUE), too fast to catch by painting the view afterwards.
+	ShowBDNavCurtain(true);
 
 	m_bBDNavKeepSession = true;
 	CloseMedia(TRUE);
@@ -21837,6 +21917,7 @@ void CMainFrame::BDNavRebuild()
 	g_bBDNavNoQueueApplied = false;
 
 	if (!OpenFile(nav.GetMarkerPath(), INVALID_TIME, FALSE)) {
+		ShowBDNavCurtain(false);   // D-13: falling back to plain playback -- nothing left to hide behind it
 		nav.Close();
 		m_bBDNavActive = false;
 		g_bBDNavSubpicNoQueue = false;

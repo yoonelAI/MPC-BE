@@ -1336,6 +1336,16 @@ public:
 	uint32_t m_nBDNavChapGen = 0;
 	bool m_bBDNavKeepSession = false;
 	bool m_bBDNavPreZoom = false;   // BDMenu D-13: ZoomVideoWindow() before any graph (assumed 16:9)
+	// BDMenu D-13 (2026-12-27): black "curtain" popup window shown over the view's client area during
+	// a format-change rebuild, so the disc opens at MPC-BE's normal default (small) window size yet the
+	// rebuild's ~1 frame of leftover renderer content never reaches the screen. Created lazily, lives for
+	// the app's lifetime (destroyed in OnDestroy), just hidden/shown per rebuild -- cheap, no flicker from
+	// repeated create/destroy. Toggle: bdnav_nocurtain.txt in the data dir disables it (diagnostics --
+	// e.g. while a rebuild must stay visually detectable by eye instead of by bdnav.log).
+	HWND m_hBDNavCurtain = nullptr;
+	bool m_bBDNavCurtainShown = false;
+	bool m_bBDNavCurtainEnabled = true;
+	void ShowBDNavCurtain(bool show);
 	DWORD m_dwBDNavRebuildTick = 0;
 	DWORD m_dwBDNavRebuildDeadline = 0;
 	// BDMenu diagnostic (倩女幽魂 freeze, 2026-12-04): is the picture actually advancing (IQualProp
